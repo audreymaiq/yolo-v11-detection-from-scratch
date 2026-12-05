@@ -30,17 +30,25 @@ from yolo11 import __version__
 LOGGER = logging.getLogger(__name__) 
 
 class DetectionTrainer:
+    # Settings an explicit override may change on resume (as in the reference trainer), e.g. to fit memory or move device
+    RESUME_OVERRIDABLE = frozenset(
+        {"imgsz", "batch", "device", "close_mosaic", "augmentations", "save_period", "workers", "cache", "patience",
+         "time", "freeze", "val", "plots"}
+    )
 
     def __init__(self, cfg, logger=None, tracker=None, overrides=None):
+        """``cfg`` is the full config; ``overrides`` holds only the values the user set explicitly (CLI flags).
+
+        Keeping them apart matters on resume, where the checkpoint's settings win over the config file and only
+        explicit overrides may change them (see ``check_resume``).
+        """
         if not isinstance(cfg, dict):
             raise TypeError("DetectionTrainer cfg must be a dictionary, not a path.")
-        config_dict = cfg
-        if overrides:
-            config_dict = {**config_dict, **overrides}
-        self.args = SimpleNamespace(**config_dict)
+        overrides = overrides or {}
+        self.args = SimpleNamespace(**{**cfg, **overrides})
         self.tracker = tracker  # experiments.tracker.ExperimentTracker or None
 
-        self.check_resume(config_dict)
+        self.check_resume(overrides)
         
         # Device setup
         self.device = select_device(getattr(self.args, 'device', None))
@@ -111,7 +119,12 @@ class DetectionTrainer:
         self._do_train()
     
     def check_resume(self, overrides):
-        """Check if resume checkpoint exists and update arguments accordingly."""
+        """On resume, continue with the checkpoint's settings; only explicit ``overrides`` in ``RESUME_OVERRIDABLE`` apply.
+
+        The config file is not consulted: its values (and the defaults it falls back to) are indistinguishable from
+        deliberate changes, and silently taking them would change batch size (hence gradient accumulation and weight
+        decay), image size or device in the middle of a run. Explicit overrides of other keys are ignored with a warning.
+        """
         resume = getattr(self.args, 'resume', False)  # Default to False if not set
         if resume:
             try:
@@ -126,30 +139,25 @@ class DetectionTrainer:
                 # Load checkpoint args
                 ckpt_args = load_checkpoint(checkpoint_path)[0].args
                 
-                # Check that resume data YAML exists, otherwise use current data
-                if not isinstance(ckpt_args["data"], dict) and not Path(ckpt_args["data"]).exists():
+                # The run's data, unless given explicitly or moved (then the current config's)
+                if overrides.get("data"):
+                    ckpt_args["data"] = overrides["data"]
+                elif not isinstance(ckpt_args["data"], dict) and not Path(ckpt_args["data"]).exists():
                     ckpt_args["data"] = self.args.data
 
                 resume = True
                 self.args = get_cfg(ckpt_args)
                 self.args.model = self.args.resume = str(checkpoint_path.resolve())  # reinstate model
-                for k in (
-                    "imgsz",
-                    "batch",
-                    "device",
-                    "close_mosaic",
-                    "augmentations",
-                    "save_period",
-                    "workers",
-                    "cache",
-                    "patience",
-                    "time",
-                    "freeze",
-                    "val",
-                    "plots",
-                ):  # allow arg updates to reduce memory or update device on resume
-                    if k in overrides:
-                        setattr(self.args, k, overrides[k])
+                ignored = []
+                for k, v in overrides.items():
+                    if k in self.RESUME_OVERRIDABLE:
+                        setattr(self.args, k, v)
+                    elif k not in {"resume", "model", "data"} and v != getattr(self.args, k, None):
+                        ignored.append(k)
+                if ignored:
+                    LOGGER.warning(
+                        f"Resume ignores {ignored} and keeps the checkpoint's values; start a new run to change them."
+                    )
 
                 # Handle augmentations parameter for resume: check if user provided custom augmentations
                 if ckpt_args.get("augmentations") is not None:
@@ -271,7 +279,7 @@ class DetectionTrainer:
             
             # EMA attribute update
             if self.ema:
-                self.ema.update_attr(self.model, include=["yaml", "nc", "args", "names", "stride", "class_weights"])
+                self.ema.update_attr(self.model, include=["yaml", "nc", "args", "names", "stride", "class_weights", "intensity_range"])
             
             # Validation
             final_epoch = epoch + 1 >= self.epochs
@@ -421,6 +429,7 @@ class DetectionTrainer:
     def set_model_attributes(self):
         self.model.nc = self.data["nc"]
         self.model.names = self.data["names"]
+        self.model.intensity_range = self.data.get("intensity_range")  # inference must map pixels as training did
         self.model.args = self.args
         self.loss_names = getattr(self.model, 'loss_names', ["box_loss", "cls_loss", "dfl_loss"])
 
@@ -539,14 +548,19 @@ class DetectionTrainer:
         self.resume_grads = state.get("grads")
 
     def _handle_nan_recovery(self, epoch):
-        """Detect and recover from NaN/Inf loss and fitness collapse by loading last checkpoint."""
-        loss_nan = self.loss is not None and not self.loss.isfinite()
-        fitness_nan = self.fitness is not None and not np.isfinite(self.fitness)
-        fitness_collapse = self.best_fitness and self.best_fitness > 0 and self.fitness == 0
-        corrupted = loss_nan and (fitness_nan or fitness_collapse)
-        reason = "Loss NaN/Inf" if loss_nan else "Fitness NaN/Inf" if fitness_nan else "Fitness collapse"
-        if not corrupted:
+        """Roll back to last.pt when the state the next epoch would continue from is corrupted.
+
+        That state is checked directly rather than inferred from the loss: a non-finite loss alone corrupts nothing
+        when AMP's GradScaler skips the step it overflowed, and the last batch's loss says nothing about the batches
+        before it. Corrupted means non-finite values in the weights, buffers or pending gradients of the model, or in
+        the EMA (this needs no validation, so it also works with ``val=False``), or a validation fitness that fell to 0
+        after the run had learned something (weights finite but diverged).
+        """
+        bad_state = self._nonfinite_state()
+        fitness_collapse = bool(self.best_fitness) and self.best_fitness > 0 and self.fitness == 0
+        if not bad_state and not fitness_collapse:
             return False
+        reason = f"NaN/Inf in {bad_state}" if bad_state else "Fitness collapse"
         if epoch == self.start_epoch or not self.last.exists():
             LOGGER.warning(f"{reason} detected but can not recover from last.pt...")
             return False  # Cannot recover on first epoch, let training continue
@@ -566,6 +580,24 @@ class DetectionTrainer:
         del ckpt, ema_state
         self.scheduler.last_epoch = epoch - 1
         return True
+
+    def _nonfinite_state(self) -> str | None:
+        """Name the first model/EMA tensor (weight, buffer or pending gradient) holding NaN/Inf, or ``None``.
+
+        Pending gradients count only without AMP: with AMP they are loss-scaled, and an overflow in them is expected
+        and harmless, since the GradScaler skips that optimizer step and the gradients are then zeroed.
+        """
+        sources = [("model", unwrap_model(self.model))] + ([("EMA", self.ema.ema)] if self.ema else [])
+        for prefix, module in sources:
+            for k, v in module.state_dict().items():
+                if v.dtype.is_floating_point and not torch.isfinite(v).all():
+                    return f"{prefix} {k}"
+        if self.amp:
+            return None
+        for k, p in unwrap_model(self.model).named_parameters():
+            if p.grad is not None and not torch.isfinite(p.grad).all():
+                return f"model {k}.grad"
+        return None
 
     def get_model(self, cfg: str | dict | None = None, weights: str | None = None, verbose: bool = True):
         # Determine channels from data

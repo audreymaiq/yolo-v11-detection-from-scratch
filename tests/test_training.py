@@ -198,3 +198,59 @@ def test_ema_update_attr_copies_only_included():
     other.names, other.extra = {0: "a"}, 1
     ema.update_attr(other, include=["names"])
     assert ema.ema.names == {0: "a"} and not hasattr(ema.ema, "extra")
+
+
+# ---------------------------------------------------------------- NaN recovery
+def _trainer_state(amp=False, best_fitness=0.0, fitness=None):
+    from yolo11.training.trainer import DetectionTrainer
+
+    trainer = DetectionTrainer.__new__(DetectionTrainer)
+    trainer.model = ModelRegistry.get_model("yolov11n", nc=2, verbose=False)
+    trainer.ema = ModelEMA(trainer.model)
+    trainer.amp, trainer.best_fitness, trainer.fitness = amp, best_fitness, fitness
+    trainer.loss = torch.tensor(1.0)
+    return trainer
+
+
+def _detected(trainer) -> bool:
+    """Whether _handle_nan_recovery judges the state corrupted (it then warns it can't recover in the first epoch)."""
+    from pathlib import Path
+    from unittest import mock
+
+    trainer.start_epoch, trainer.last = 0, Path("missing.pt")
+    with mock.patch("yolo11.training.trainer.LOGGER.warning") as warn:
+        assert trainer._handle_nan_recovery(epoch=0) is False
+    return warn.called
+
+
+def test_nan_weights_are_detected_without_validation():
+    trainer = _trainer_state(fitness=None)  # val=False
+    assert not _detected(trainer)
+    with torch.no_grad():
+        next(trainer.model.parameters())[0] = float("nan")
+    assert _detected(trainer)
+
+
+def test_nan_in_ema_or_bn_buffers_is_detected():
+    trainer = _trainer_state()
+    trainer.ema.ema.model[0].bn.running_var[0] = float("inf")
+    assert _detected(trainer)
+
+
+def test_nan_loss_with_intact_weights_is_not_corruption():
+    trainer = _trainer_state(amp=True, best_fitness=0.3, fitness=0.31)
+    trainer.loss = torch.tensor(float("nan"))  # an overflowed AMP step, skipped by the GradScaler
+    assert not _detected(trainer)
+
+
+def test_pending_gradients_count_only_without_amp():
+    for amp in (True, False):
+        trainer = _trainer_state(amp=amp)
+        p = next(trainer.model.parameters())
+        p.grad = torch.full_like(p, float("inf"))
+        assert _detected(trainer) == (not amp)
+
+
+def test_fitness_collapse_is_detected():
+    assert _detected(_trainer_state(best_fitness=0.3, fitness=0.0))
+    assert not _detected(_trainer_state(best_fitness=0.0, fitness=0.0))  # nothing learned yet

@@ -1,8 +1,7 @@
 import numpy as np
 from typing import Any
 
-# NumPy 2.0 renamed `trapz` to `trapezoid`
-_trapezoid = getattr(np, "trapezoid", None) or np.trapz
+_RECALL_LEVELS = np.linspace(0, 1, 101)  # COCOeval recall thresholds
 
 class DetMetrics:
     """Utility class for computing detection metrics such as precision, recall, and mean average precision (mAP).
@@ -216,8 +215,8 @@ def ap_per_class(
         ap (np.ndarray): Average precision for each class at different IoU thresholds.
         unique_classes (np.ndarray): An array of unique classes that have data.
     """
-    # Sort by objectness
-    i = np.argsort(-conf)
+    # Sort by confidence; stable, so equal confidences keep a reproducible order (as COCOeval's mergesort)
+    i = np.argsort(-conf, kind="stable")
     tp, conf, pred_cls = tp[i], conf[i], pred_cls[i]
 
     # Find unique classes
@@ -270,31 +269,22 @@ def ap_per_class(
     return tp, fp, p, r, f1, ap, unique_classes.astype(int)
 
 def compute_ap(recall: np.ndarray, precision: np.ndarray) -> tuple:
-    """Compute the average precision (AP) given the recall and precision curves.
+    """Average precision as COCOeval defines it: the mean, over the 101 recall levels 0, 0.01, ..., 1, of the best
+    precision reached at that recall or beyond, and 0 for levels the detections never reach.
 
     Args:
-        recall (np.ndarray): The recall curve.
+        recall (np.ndarray): The recall curve (non-decreasing, detections in decreasing confidence).
         precision (np.ndarray): The precision curve.
 
     Returns:
         (float): Average precision.
-        (np.ndarray): Precision envelope curve.
-        (np.ndarray): Recall curve with sentinel values appended.
+        (np.ndarray): Precision envelope at each detection, then 0 (for levels beyond the last recall).
+        (np.ndarray): Recall curve.
     """
-    # Match Ultralytics compute_ap: close the curve at the last observed recall.
-    # Jumping directly from a partial recall to 1.0 overestimates AP.
-    mrec = np.concatenate(([0.0], recall, [recall[-1] if len(recall) else 1.0], [1.0]))
-    mpre = np.concatenate(([1.0], precision, [0.0], [0.0]))
-
-    # Compute the precision envelope
-    mpre = np.flip(np.maximum.accumulate(np.flip(mpre)))
-
-    # Ultralytics-style 101-point interpolation. Official COCOeval also handles
-    # crowd, area ranges and max detections, so this is not a COCOeval result.
-    x = np.linspace(0, 1, 101)
-    ap = _trapezoid(np.interp(x, mrec, mpre), x)
-
-    return ap, mpre, mrec
+    mpre = np.concatenate((precision, [0.0]))
+    mpre = np.flip(np.maximum.accumulate(np.flip(mpre)))  # envelope: best precision at this recall or beyond
+    first = np.searchsorted(recall, _RECALL_LEVELS, side="left")  # first detection reaching each level, else len
+    return mpre[first].mean(), mpre, recall
 
 def smooth(y: np.ndarray, f: float = 0.05) -> np.ndarray:
     """Box filter of fraction f."""

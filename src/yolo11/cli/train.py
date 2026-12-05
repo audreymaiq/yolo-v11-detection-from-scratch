@@ -21,7 +21,9 @@ def run(args: argparse.Namespace) -> None:
     from yolo11.experiments.tracker import ExperimentTracker
     from yolo11.training.trainer import DetectionTrainer
 
-    overrides = {k: getattr(args, k) for k in ("data", "name", "epochs", "batch", "device", "resume", "seed")}
+    # Only flags the user actually passed: on --resume they are the only values allowed to differ from the checkpoint
+    flags = {k: getattr(args, k) for k in ("data", "name", "epochs", "batch", "device", "resume", "seed")}
+    overrides = {k: v for k, v in flags.items() if v is not None}
     config = load_config(args.config, overrides)
 
     logger = get_logger("yolo11", log_file="logs/train.log", log_level="DEBUG" if args.debug else "INFO")
@@ -31,7 +33,7 @@ def run(args: argparse.Namespace) -> None:
     use_wandb = bool(config.get("wandb")) and not args.debug
     tracker = ExperimentTracker(config, use_mlflow=use_mlflow, use_wandb=use_wandb)
     try:
-        DetectionTrainer(config, logger=logger, tracker=tracker).train()
+        DetectionTrainer(config, logger=logger, tracker=tracker, overrides=overrides).train()
         logger.info("Training completed.")
     except Exception:
         logging.getLogger("yolo11").exception("Training failed")

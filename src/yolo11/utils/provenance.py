@@ -76,7 +76,8 @@ def dataset_fingerprint(dataset) -> dict[str, Any]:
     """Identify the data a ``YOLODataset`` serves: its images, their sizes and their labels.
 
     The hash covers each image's path relative to the dataset root (so moving the dataset or switching OS keeps
-    it), the image size and the labels after ``single_cls``/``classes``/``fraction`` are applied. Editing a label
+    it), the image size and the labels (boxes, and polygons when the labels have them) after
+    ``single_cls``/``classes``/``fraction`` are applied. Editing a label
     or adding/removing an image changes it; editing pixels without resizing the image does not.
     """
     root = Path(dataset.data["path"]) if dataset.data and dataset.data.get("path") else None
@@ -95,6 +96,8 @@ def dataset_fingerprint(dataset) -> dict[str, Any]:
         h.update(name.encode() + b"\0")
         h.update(np.asarray(lb["shape"], dtype=np.int64).tobytes())
         h.update(cls.tobytes() + boxes.tobytes())
+        for seg in lb.get("segments") or ():  # polygon labels shape training too; box datasets hash as before
+            h.update(np.asarray(seg, dtype=np.float32).tobytes() + b"\0")
         instances += len(cls)
     return {"images": len(dataset.labels), "instances": instances, "sha256": h.hexdigest()}
 

@@ -8,14 +8,14 @@ predict, export to ONNX / TorchScript).
 The exact versions every environment uses (development, CI, Docker) are pinned in `uv.lock`:
 
 ```bash
-uv sync --extra export                     # .venv with the locked versions, ONNX export and dev tools (pytest, ruff)
-uv sync --extra export --extra tracking    # + MLflow / W&B
+uv sync --extra export --extra coco                     # locked versions, ONNX export, pycocotools, dev tools
+uv sync --extra export --extra coco --extra tracking    # + MLflow / W&B
 ```
 
 Without uv, pip resolves the ranges in `pyproject.toml` instead (versions may differ from the lock):
 
 ```bash
-pip install -e ".[export]"   # core + ONNX export
+pip install -e ".[export,coco]"   # core + ONNX export + pycocotools
 pip install --group dev      # pytest, ruff (pip >= 25.1)
 ```
 
@@ -52,12 +52,33 @@ yolo11 predict --weights runs/COCO2017/weights/best.pt --source path/to/images -
 yolo11 export --weights runs/COCO2017/weights/best.pt --format onnx --simplify
 yolo11 predict --weights runs/COCO2017/weights/best.onnx --source path/to/images --batch 8
 
-# COCO json -> YOLO labels
-yolo11 convert-coco --json annotations/instances_val2017.json --output labels/val2017
+# COCO json -> YOLO labels (--segments: polygons, as the reference COCO labels; needed for copy_paste)
+yolo11 convert-coco --json annotations/instances_train2017.json --output labels/train2017 --segments
+yolo11 convert-coco --json annotations/instances_val2017.json --output labels/val2017 --segments
 ```
 
 Dataset layout follows the YOLO convention: `images/<split>/x.jpg` with labels in `labels/<split>/x.txt`
 (`class cx cy w h`, normalized), described by a `data.yaml` (`path`, `train`, `val`, `names`).
+
+Labels may also be polygons (`class x1 y1 x2 y2 x3 y3 ...`, normalized), as the reference COCO labels are. The model
+still only detects boxes; the polygons are a training aid: after a warp each box is refitted to the visible part of
+its outline, and `copy_paste` (share of an image's objects pasted back mirrored, `copy_paste_mode: flip`) uses them as
+masks. A dataset must be all polygons or all boxes; a mix is used as boxes only (with a warning).
+
+Images of any bit depth are read the same way in training, validation and prediction: 8-bit images as stored, and
+16-bit/float images mapped to 0..255 over `intensity_range` in `data.yaml` (default: the full range of the type). Set
+it for data that does not fill that range, e.g. `intensity_range: [0, 4095]` for a 12-bit sensor stored in 16-bit
+files, or a window such as `[-160, 240]`; values outside are clipped. It is saved in checkpoints and exports.
+`channels: 1` trains on grayscale.
+
+Validation scores detections in original-image pixels, clipped to the image as `yolo11 predict` returns them, matches
+them to ground truth in decreasing confidence and averages precision over COCO's 101 recall levels.
+
+Published COCO numbers come from pycocotools (crowd regions ignored, 100 detections per image). With
+`coco_annotations: annotations/instances_val2017.json` in `data.yaml` (relative to `path`), `yolo11 val` and the final
+evaluation after training write `predictions.json` with that file's category and image ids and also report
+`metrics/mAP50-95(COCO)` and `metrics/mAP50(COCO)` from COCOeval (needs the `coco` extra). Class `i` must be the
+`i`-th category by id, as `yolo11 convert-coco` writes it; other orders are refused.
 
 ## Runs: provenance, tracking, resume
 
@@ -76,7 +97,9 @@ random number generators, and the shuffle order depends only on `seed` and the e
 `deterministic: True` a resumed run ends bit-identical to one that never stopped (`tests/test_resume.py`, on CPU; on
 GPU, CUDA kernels without a deterministic variant can still make runs differ slightly); with worker
 processes the augmentations after a resume are reproducible but not the ones the uninterrupted run would have drawn.
-Resuming on data whose fingerprint changed logs a warning. Training state is stripped from `last.pt`/`best.pt` (and
+On resume the settings come from the checkpoint, not the config file; of the command-line flags only `--batch`,
+`--device` and `--data` change them (others are ignored with a warning). Resuming on data whose fingerprint changed
+logs a warning. Training state is stripped from `last.pt`/`best.pt` (and
 weights halved) when training finishes.
 
 ## Layout

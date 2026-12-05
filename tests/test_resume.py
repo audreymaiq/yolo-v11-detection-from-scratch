@@ -151,3 +151,24 @@ def test_shuffle_order_depends_on_seed_and_epoch_only():
     b.set_epoch(2)
     assert list(b) == epochs[2]  # a fresh sampler set to an epoch replays it
     assert list(EpochShuffleSampler(50, seed=2)) != epochs[0]  # the seed changes the order
+
+
+def test_resume_takes_settings_from_the_checkpoint_not_the_config(runs, tmp_path, monkeypatch):
+    """Through the CLI: the config file's values never override the checkpoint; explicit flags do where allowed."""
+    _, stopped, ckpt, _ = runs
+    last = tmp_path / "run" / "weights" / "last.pt"
+    last.parent.mkdir(parents=True)
+    torch.save(ckpt, last)
+    saved = ckpt["train_args"]
+    cfg = yaml.safe_load((stopped.parent / "stopped.yaml").read_text())
+    cfg.update(batch=saved["batch"] + 2, imgsz=2 * saved["imgsz"], seed=saved["seed"] + 1)
+    other = tmp_path / "other.yaml"
+    other.write_text(yaml.safe_dump(cfg))
+
+    seen = []
+    monkeypatch.setattr(DetectionTrainer, "train", lambda self: seen.append(self.args))
+    assert main(["train", "--config", str(other), "--resume", str(last)]) == 0
+    assert (seen[0].batch, seen[0].imgsz, seen[0].seed) == (saved["batch"], saved["imgsz"], saved["seed"])
+
+    assert main(["train", "--config", str(other), "--resume", str(last), "--batch", "4", "--seed", "99"]) == 0
+    assert (seen[1].batch, seen[1].seed) == (4, saved["seed"])  # batch may change on resume, seed may not

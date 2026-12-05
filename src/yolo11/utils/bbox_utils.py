@@ -248,6 +248,37 @@ def xywh2xyxy(x):
     y[..., 2:] = xy + wh  # bottom right xy
     return y
 
+def resample_segments(segments: list[np.ndarray], n: int = 1000) -> list[np.ndarray]:
+    """Resample each closed polygon ``(k, 2)`` to ``n`` points evenly spaced along its vertex index.
+
+    The polygon is closed (first point appended) before interpolating, so the last edge is sampled too. All
+    polygons get the same point count, which lets them be stacked into one ``(N, n, 2)`` array and transformed
+    together. Same as the reference implementation.
+    """
+    out = []
+    for s in segments:
+        s = np.concatenate((s, s[0:1, :]), axis=0)
+        x = np.linspace(0, len(s) - 1, n)
+        xp = np.arange(len(s))
+        out.append(np.stack([np.interp(x, xp, s[:, i]) for i in range(2)], axis=1).astype(np.float32))
+    return out
+
+
+def segment2box(segment: np.ndarray, width: int = 640, height: int = 640) -> np.ndarray:
+    """xyxy box of the points of ``segment`` ``(n, 2)`` that lie inside a ``width`` x ``height`` image.
+
+    After a geometric transform this is the box of the visible part of the object, tighter than clipping the
+    transformed box. Returns zeros when no point is inside (the reference tests ``any(x)``, which also gives zeros
+    when every visible point has x == 0; such a box is less than 2 px wide and filtered out either way).
+    """
+    x, y = segment.T
+    inside = (x >= 0) & (y >= 0) & (x <= width) & (y <= height)
+    x, y = x[inside], y[inside]
+    if not x.size:
+        return np.zeros(4, dtype=segment.dtype)
+    return np.array([x.min(), y.min(), x.max(), y.max()], dtype=segment.dtype)
+
+
 def segments2boxes(segments: list[np.ndarray]) -> np.ndarray:
     """Convert polygons, each an (N, 2) array of xy points, to their bounding boxes in xywh format."""
     boxes = [[s[:, 0].min(), s[:, 1].min(), s[:, 0].max(), s[:, 1].max()] for s in segments]
@@ -334,10 +365,14 @@ def scale_boxes(img1_shape, boxes, img0_shape, ratio_pad=None, padding: bool = T
     """
     if ratio_pad is None:  # calculate from img0_shape
         gain = min(img1_shape[0] / img0_shape[0], img1_shape[1] / img0_shape[1])  # gain  = old / new
+        gain_y = gain_x = gain
         pad_x = round((img1_shape[1] - img0_shape[1] * gain) / 2 - 0.1)
         pad_y = round((img1_shape[0] - img0_shape[0] * gain) / 2 - 0.1)
     else:
-        gain = ratio_pad[0][0]
+        # ((gain_h, gain_w), (pad_x, pad_y)): the dataset resizes each axis to a whole number of pixels, so the two
+        # gains can differ slightly; a single (gain,) applies to both axes
+        gains = ratio_pad[0] if isinstance(ratio_pad[0], (list, tuple)) else (ratio_pad[0],)
+        gain_y, gain_x = (gains[0], gains[-1])
         pad_x, pad_y = ratio_pad[1]
 
     if padding:
@@ -346,7 +381,10 @@ def scale_boxes(img1_shape, boxes, img0_shape, ratio_pad=None, padding: bool = T
         if not xywh:
             boxes[..., 2] -= pad_x  # x padding
             boxes[..., 3] -= pad_y  # y padding
-    boxes[..., :4] /= gain
+    boxes[..., 0] /= gain_x
+    boxes[..., 1] /= gain_y
+    boxes[..., 2] /= gain_x
+    boxes[..., 3] /= gain_y
     return boxes if xywh else clip_boxes(boxes, img0_shape)
 
 def clip_boxes(boxes, shape):

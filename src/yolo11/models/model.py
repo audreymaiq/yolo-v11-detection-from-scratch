@@ -14,6 +14,31 @@ from yolo11.utils.visualize_utils import feature_visualization
 
 LOGGER = logging.getLogger(__name__)
 
+# Weights of OpenCV's BGR2GRAY in RGB order: what a gray model sees of a color image (data/image_io.to_model_channels)
+GRAY_FROM_RGB = (0.299, 0.587, 0.114)
+
+
+def adapt_input_channels(weight: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """First-layer filters shaped like ``target`` that respond as ``weight`` does on the inputs it was trained for.
+
+    - RGB -> gray: a gray image enters an RGB model as R = G = B = g, where the filters give sum_c(w_c) * g; the gray
+      filter is therefore the sum over the color channels (a mean would scale every activation by 1/3, against the
+      BatchNorm statistics that follow).
+    - gray -> RGB: a gray model sees g = 0.299 R + 0.587 G + 0.114 B of a color image (as in training), so the color
+      filters are the gray filter times those weights; the RGB model then matches the gray one on every image.
+    - other counts: shared input channels are copied, the remaining ones keep ``target``'s initialization.
+    """
+    c_in, channels = weight.shape[1], target.shape[1]
+    if c_in == 3 and channels == 1:
+        return weight.sum(1, keepdim=True)
+    if c_in == 1 and channels == 3:
+        return weight * weight.new_tensor(GRAY_FROM_RGB).view(1, 3, 1, 1)
+    out = target.clone()
+    c = min(c_in, channels)
+    out[:, :c] = weight[:, :c]
+    return out
+
+
 def initialize_weights(model):
     """Initialize model weights to random values."""
     for m in model.modules():
@@ -432,22 +457,14 @@ class DetectionModel(torch.nn.Module):
         updated_csd = intersect_dicts(csd, self.state_dict())  # intersect
         self.load_state_dict(updated_csd, strict=False)  # load
         len_updated_csd = len(updated_csd)
-        first_conv = "model.0.conv.weight"  # hard-coded to yolo models for now
-        # mostly used to boost multi-channel training
-        state_dict = self.state_dict()
-        if first_conv not in updated_csd and first_conv in state_dict:
-            c1, c2, h, w = state_dict[first_conv].shape      # Model hiện tại
-            cc1, cc2, ch, cw = csd[first_conv].shape         # Weights tải về
-            if ch == h and cw == w:
-                if c2 == 1 and cc2 == 3:
-                    if verbose:
-                        LOGGER.info(f"Transferred weighted average of RGB input filters ({cc2}) to Grayscale model ({c2}).")
-                    avg_weight = csd[first_conv].mean(dim=1, keepdim=True)
-                    state_dict[first_conv].copy_(avg_weight)
-                else:
-                    c1, c2 = min(c1, cc1), min(c2, cc2)
-                    state_dict[first_conv][:c1, :c2] = csd[first_conv][:c1, :c2]
-                len_updated_csd += 1
+        first_conv = "model.0.conv.weight"  # hard-coded to yolo models; lets weights cross input channel counts
+        w, src = self.state_dict().get(first_conv), csd.get(first_conv)
+        if first_conv not in updated_csd and w is not None and src is not None and w.shape[2:] == src.shape[2:]:
+            n = min(len(w), len(src))  # output filters both have (all, unless the widths differ)
+            w[:n] = adapt_input_channels(src[:n], w[:n])
+            if verbose:
+                LOGGER.info(f"Adapted first-layer filters from {src.shape[1]} to {w.shape[1]} input channels.")
+            len_updated_csd += 1
         if verbose:
             LOGGER.info(f"Transferred {len_updated_csd}/{len(self.model.state_dict())} items from pretrained weights")
 

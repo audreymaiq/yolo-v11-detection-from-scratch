@@ -48,7 +48,7 @@ def run(args: argparse.Namespace) -> dict[str, list]:
         paths = images[i : i + args.batch]
         imgs = [predictor.read_image(path) for path in paths]
         t0 = time.perf_counter()
-        batch_detections = predictor.predict_batch(imgs)
+        batch_detections = predictor.predict_images(imgs)  # imgs are already read and normalized
         ms = (time.perf_counter() - t0) * 1000 / len(imgs)
         for path, img, detections in zip(paths, imgs, batch_detections):
             logger.info(f"{path.name}: {len(detections)} objects ({ms:.1f} ms)")

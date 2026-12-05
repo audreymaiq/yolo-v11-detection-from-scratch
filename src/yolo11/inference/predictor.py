@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from yolo11.data.augment import LetterBox
+from yolo11.data.image_io import normalize_intensity, read_image, to_model_channels
 from yolo11.inference.backends import Backend, load_backend
 from yolo11.postprocessing.nms import non_max_suppression
 from yolo11.utils.bbox_utils import scale_boxes
@@ -59,15 +60,16 @@ class Predictor:
             f"Loaded {weights} ({self.backend.format}) on {self.device} (imgsz={self.imgsz}, classes={len(self.names)})"
         )
 
-    @staticmethod
-    def read_image(source: str | Path | np.ndarray) -> np.ndarray:
-        """Return a BGR ``uint8`` HWC image from a path or an array."""
+    def read_image(self, source: str | Path | np.ndarray) -> np.ndarray:
+        """Return a ``uint8`` BGR HWC image, decoded and intensity-mapped exactly as in training.
+
+        Arrays are taken as BGR (or gray) in their stored depth; ``uint8`` arrays pass through unless the model was
+        trained with an ``intensity_range``.
+        """
         if isinstance(source, np.ndarray):
-            return source
-        img = cv2.imread(str(source))
-        if img is None:
-            raise FileNotFoundError(f"Cannot read image: {source}")
-        return img
+            im = source if source.ndim == 3 else cv2.cvtColor(source, cv2.COLOR_GRAY2BGR)
+            return normalize_intensity(im, self.backend.intensity_range)
+        return read_image(source, self.backend.intensity_range)
 
     def preprocess(self, images: list[np.ndarray]) -> torch.Tensor:
         """Letterbox BGR images into one ``(B, C, H, W)`` batch scaled to ``[0, 1]``.
@@ -80,11 +82,9 @@ class Predictor:
         letterbox = LetterBox(new_shape=tuple(self.imgsz), auto=auto, stride=self.stride)
         batch = []
         for im0 in images:
-            im = letterbox(image=im0)
-            if self.backend.channels == 1:
-                im = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)[..., None] if im.ndim == 3 else im[..., None]
-            else:
-                im = im[..., ::-1]  # BGR -> RGB
+            im = letterbox(image=to_model_channels(im0, self.backend.channels))  # channels first, as in training
+            if im.ndim == 2:  # cv2 drops a single channel axis
+                im = im[..., None]
             batch.append(im.transpose(2, 0, 1))
         x = torch.from_numpy(np.ascontiguousarray(np.stack(batch))).to(self.device)
         return (x.half() if self.backend.fp16 else x.float()) / 255.0
@@ -97,7 +97,11 @@ class Predictor:
     @torch.no_grad()
     def predict_batch(self, sources: list[str | Path | np.ndarray]) -> list[list[dict[str, Any]]]:
         """Detect objects in several images with one forward pass; returns one detection list per image."""
-        images = [self.read_image(s) for s in sources]
+        return self.predict_images([self.read_image(s) for s in sources])
+
+    @torch.no_grad()
+    def predict_images(self, images: list[np.ndarray]) -> list[list[dict[str, Any]]]:
+        """Like ``predict_batch`` for images already returned by ``read_image`` (not normalized a second time)."""
         if not images:
             return []
         fixed = self.backend.batch

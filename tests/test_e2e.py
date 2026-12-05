@@ -258,3 +258,37 @@ def test_predict_cli_with_onnx(exports, tiny_dataset, tmp_path):
     assert results == 0
     saved = json.loads(next(tmp_path.glob("exp_*/predictions.json")).read_text())
     assert len(saved) == len(list(src.glob("*.jpg")))
+
+def test_val_with_coco_annotations_reports_cocoeval(run_dir, tiny_dataset, tmp_path):
+    pytest.importorskip("pycocotools")
+    import cv2
+
+    from yolo11.data.config import load_data_config
+
+    data = load_data_config(tiny_dataset)
+    val_dir = Path(data["val"])
+    images, annotations = [], []
+    for i, im in enumerate(sorted(val_dir.glob("*.jpg"))):
+        h, w = cv2.imread(str(im)).shape[:2]
+        images.append({"id": 100 + i, "file_name": im.name, "width": w, "height": h})
+        for line in (val_dir.parent.parent / "labels" / "val" / f"{im.stem}.txt").read_text().splitlines():
+            c, cx, cy, bw, bh = (float(v) for v in line.split())
+            box = [(cx - bw / 2) * w, (cy - bh / 2) * h, bw * w, bh * h]
+            annotations.append({"id": len(annotations) + 1, "image_id": 100 + i, "category_id": [1, 3][int(c)],
+                                "bbox": box, "area": box[2] * box[3], "iscrowd": 0})
+    anno = tmp_path / "instances_val.json"
+    anno.write_text(json.dumps({"images": images, "annotations": annotations,
+                                "categories": [{"id": 1, "name": "square"}, {"id": 3, "name": "bar"}]}))
+    cfg = yaml.safe_load(Path(tiny_dataset).read_text())
+    cfg["coco_annotations"] = str(anno)
+    data_yaml = tmp_path / "data.yaml"
+    data_yaml.write_text(yaml.safe_dump(cfg))
+
+    out = tmp_path / "metrics.json"
+    assert main(["val", "--weights", str(run_dir / "weights" / "best.pt"), "--data", str(data_yaml), "--imgsz", "64",
+                 "--device", "cpu", "--workers", "0", "--save-dir", str(tmp_path / "val"), "--output", str(out)]) == 0
+    stats = json.loads(out.read_text())
+    assert {"metrics/mAP50-95(COCO)", "metrics/mAP50(COCO)"} <= set(stats)
+    preds = json.loads((tmp_path / "val" / "predictions.json").read_text())
+    assert preds and {p["category_id"] for p in preds} <= {1, 3}  # the annotation file's category ids
+    assert {p["image_id"] for p in preds} <= {im["id"] for im in images}  # and its image ids

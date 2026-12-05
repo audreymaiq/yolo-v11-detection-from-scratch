@@ -39,6 +39,7 @@ class Backend:
         batch (int | None): Fixed batch size, or ``None`` when any batch size is accepted.
         dynamic (bool): Whether the input height and width may differ from ``imgsz``.
         channels (int): Number of input channels.
+        intensity_range (list[float] | None): Raw pixel values mapped to 0..255, as in training (data/image_io.py).
         fp16 (bool): Whether the model expects half-precision input.
     """
 
@@ -52,6 +53,7 @@ class Backend:
         self.batch: int | None = None
         self.dynamic = False
         self.channels = 3
+        self.intensity_range: list[float] | None = None
         self.fp16 = False
 
     def apply_metadata(self, metadata: dict[str, Any], path: Path) -> None:
@@ -64,6 +66,7 @@ class Backend:
         imgsz = metadata["imgsz"]
         self.imgsz = [int(imgsz), int(imgsz)] if isinstance(imgsz, (int, str)) else [int(x) for x in imgsz]
         self.channels = int(metadata.get("channels", 3))
+        self.intensity_range = metadata.get("intensity_range")
 
     def forward(self, im: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
@@ -91,6 +94,7 @@ class PyTorchBackend(Backend):
         if train_imgsz:
             self.imgsz = [train_imgsz, train_imgsz] if isinstance(train_imgsz, int) else list(train_imgsz)
         self.channels = int(getattr(self.model, "yaml", {}).get("channels", 3))
+        self.intensity_range = getattr(self.model, "intensity_range", None)
         self.dynamic = True
 
     def forward(self, im: torch.Tensor) -> torch.Tensor:

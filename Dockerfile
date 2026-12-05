@@ -25,8 +25,8 @@ ENV UV_COMPILE_BYTECODE=1 \
 
 WORKDIR /app
 
-# Extras to install, e.g. --build-arg EXTRAS="--extra export --extra tracking"
-ARG EXTRAS="--extra export"
+# Extras to install, e.g. --build-arg EXTRAS="--extra export --extra coco --extra tracking"
+ARG EXTRAS="--extra export --extra coco"
 
 # Dependencies first: this layer is rebuilt only when the lock changes, not on every source edit.
 COPY pyproject.toml uv.lock README.md ./

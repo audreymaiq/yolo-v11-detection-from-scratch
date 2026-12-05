@@ -1,10 +1,11 @@
 import random
+from copy import deepcopy
 import math
 import cv2
 import torch
 import numpy as np
 
-from yolo11.utils.bbox_utils import bbox_ioa
+from yolo11.utils.bbox_utils import bbox_ioa, segment2box
 from yolo11.data.preprocessor import Instances
 
 def v8_transforms(dataset, imgsz, hyp, stretch=False, pad_value=114):
@@ -33,20 +34,23 @@ def v8_transforms(dataset, imgsz, hyp, stretch=False, pad_value=114):
         pre_transform=None if stretch else LetterBox(new_shape=(imgsz, imgsz), padding_value=pad_value),
         pad_val=pad_value,
     )
-    pre_transform = Compose([mosaic, affine]) if mosaic else affine
+    # 3. CopyPaste (needs polygon labels): after Mosaic, on the mosaic canvas, before the affine warp
+    copy_paste_prob = get_hyp("copy_paste")
+    copy_paste = CopyPaste(p=copy_paste_prob, mode=get_hyp("copy_paste_mode", "flip")) if copy_paste_prob > 0.0 else None
+    pre_transform = Compose([t for t in (mosaic, copy_paste, affine) if t is not None])
     transforms_list = [pre_transform]
     
-    # 3. MixUp
+    # 4. MixUp
     mixup_prob = get_hyp("mixup")
     if mixup_prob > 0.0:
         transforms_list.append(MixUp(dataset, pre_transform=pre_transform, p=mixup_prob))
         
-    # 4. CutMix
+    # 5. CutMix
     cutmix_prob = get_hyp("cutmix")
     if cutmix_prob > 0.0:
         transforms_list.append(CutMix(dataset, pre_transform=pre_transform, p=cutmix_prob))
         
-    # 5. Color/Flip Transforms
+    # 6. Color/Flip Transforms
     transforms_list.extend([
         RandomHSV(hgain=get_hyp("hsv_h"), sgain=get_hyp("hsv_s"), vgain=get_hyp("hsv_v")),
         RandomGrayscale(p=get_hyp("grayscale")),
@@ -371,63 +375,40 @@ class Mosaic(BaseMixTransform):
             img4[y1a:y2a, x1a:x2a] = img[y1b:y2b, x1b:x2b]
             padw = x1a - x1b
             padh = y1a - y1b
-            self._update_labels(labels_patch, padw, padh, (x1b, y1b, x2b, y2b))
+            self._update_labels(labels_patch, padw, padh)
             mosaic_labels.append(labels_patch)
         final_labels = self._cat_labels(mosaic_labels)
         final_labels['img'] = img4
         return final_labels
 
     @staticmethod
-    def _update_labels(labels, padw, padh, clip_rect=None):
-        """Add padding to bboxes"""
+    def _update_labels(labels, padw, padh):
+        """Move a tile's boxes and polygons to mosaic canvas pixels (xyxy)."""
         instances = labels['instances']
-        instances.denormalize(labels['img'].shape[1], labels['img'].shape[0])
         instances.convert_bbox("xyxy")
-        
-        if clip_rect is not None:
-            # Clip to the source patch region [x1, y1, x2, y2]
-            # Note: clip_rect is (x1b, y1b, x2b, y2b)
-            bboxes = instances.bboxes
-            bboxes[:, 0] = np.clip(bboxes[:, 0], clip_rect[0], clip_rect[2])
-            bboxes[:, 1] = np.clip(bboxes[:, 1], clip_rect[1], clip_rect[3])
-            bboxes[:, 2] = np.clip(bboxes[:, 2], clip_rect[0], clip_rect[2])
-            bboxes[:, 3] = np.clip(bboxes[:, 3], clip_rect[1], clip_rect[3])
-            instances.update(bboxes)
-
+        instances.denormalize(labels['img'].shape[1], labels['img'].shape[0])
         instances.add_padding(padw, padh)
-        instances.convert_bbox("xywh")
 
     def _cat_labels(self, mosaic_labels):
-        """Concat labels, clip to mosaic size, remove zero-area boxes.
-        Args:
-            mosaic_labels (list[dict]): List of 4 labels.
-        Returns:
-            (dict): Combined labels.
+        """Join the four tiles' labels, clip them to the canvas and drop what the canvas cut away.
+
+        A tile's cut-off parts lie outside the canvas, so clipping to the canvas leaves exactly the visible parts of
+        boxes and polygons. Boxes and polygons stay in canvas pixels (xyxy) for CopyPaste and RandomPerspective.
         """
         if not mosaic_labels:
             return {}
-        cls = []
-        bboxes = []
         imgsz = self.imgsz * 2
-        for lab in mosaic_labels:
-            instances = lab['instances']
-            instances.denormalize(lab['img'].shape[1], lab['img'].shape[0])
-            instances.convert_bbox("xyxy")
-            cls.append(torch.tensor(lab['cls']))
-            bboxes.append(instances.bboxes)
-        boxes = torch.clamp(torch.from_numpy(np.concatenate(bboxes, 0)), 0, imgsz)
-        good = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1]) > 0
         final_labels = {
             'im_file': mosaic_labels[0].get('im_file', None),
             'ori_shape': mosaic_labels[0].get('ori_shape', None),
             'resized_shape': (imgsz, imgsz),
-            'cls': torch.cat(cls, 0)[good],
+            'cls': np.concatenate([np.asarray(lab['cls']).reshape(-1, 1) for lab in mosaic_labels], 0),
+            'instances': Instances.concatenate([lab['instances'] for lab in mosaic_labels], axis=0),
             'mosaic_border': self.border,  # consumed by RandomPerspective
         }
-        instances = Instances(boxes[good].numpy(), bbox_format="xyxy", normalized=False)
-        instances.convert_bbox("xywh")
-        instances.normalize(imgsz, imgsz)
-        final_labels['instances'] = instances
+        final_labels['instances'].clip(imgsz, imgsz)
+        good = final_labels['instances'].remove_zero_area_boxes()
+        final_labels['cls'] = final_labels['cls'][good]
         return final_labels
 
 class MixUp(BaseMixTransform):
@@ -482,38 +463,45 @@ class MixUp(BaseMixTransform):
         instances2.denormalize(labels2["img"].shape[1], labels2["img"].shape[0])
         instances1.convert_bbox("xyxy")
         instances2.convert_bbox("xyxy")
-        cat_instances = Instances.concatenate([instances1, instances2])
-        cat_instances.convert_bbox("xywh")
-        cat_instances.normalize(labels["img"].shape[1], labels["img"].shape[0])
-        labels['instances'] = cat_instances
-        labels["cls"] = torch.cat([torch.as_tensor(labels["cls"]), torch.as_tensor(labels2["cls"])], 0)
-        labels['instances'].remove_zero_area_boxes()
+        labels['instances'] = Instances.concatenate([instances1, instances2])  # boxes and polygons of both
+        labels["cls"] = np.concatenate([np.asarray(labels["cls"]).reshape(-1, 1), np.asarray(labels2["cls"]).reshape(-1, 1)], 0)
         return labels
 
 class CutMix(BaseMixTransform):
-    """CutMix augmentation for detection.
-    Cuts a region from second image and pastes, adjusts bboxes.
+    """CutMix augmentation for detection: paste a rectangle of a second image onto the first.
+
+    Labels must keep describing the pixels, so a cut is accepted only when
+      - it covers background of the first image (no overlap with its boxes): pasting over a labelled object would
+        leave a box whose pixels now come from the other image, and
+      - it shows at least ``ioa_thr`` of some object of the second image, whose box, clipped to the cut, is added.
+    The image is changed only once a cut is accepted; otherwise the sample is returned untouched.
+
     Attributes:
-        beta (float): For sampling ratio.
-        num_areas (int): Num tries for cut area.
-    Methods:
-        _mix_transform: Apply cut.
-        _rand_bbox: Random bbox for cut.
+        beta (float): Beta distribution parameter for the cut ratio.
+        num_areas (int): Number of candidate cuts drawn; one of those on background is used.
+        ioa_thr (float): Minimum fraction of a second-image box inside the cut for it to be labelled.
+
     Examples:
         >>> cutmix = CutMix(dataset, p=0.5)
         >>> augmented_labels = cutmix(labels)
     """
-    def __init__(self, dataset, pre_transform=None, p=0.0, beta=1.0) -> None:
+
+    def __init__(self, dataset, pre_transform=None, p=0.0, beta=1.0, num_areas=3, ioa_thr=0.1) -> None:
         """Initialize CutMix.
+
         Args:
-            dataset: Dataset.
-            pre_transform: Pre-mix transform.
-            p: Probability.
-            beta: Beta param.
-            num_areas: Num areas to try.
+            dataset: Dataset to draw the second image from.
+            pre_transform: Transform applied to the second image before mixing.
+            p (float): Probability of applying CutMix.
+            beta (float): Beta distribution parameter for the cut ratio.
+            num_areas (int): Number of candidate cuts drawn.
+            ioa_thr (float): Minimum fraction of a second-image box inside the cut for it to be labelled. Parts of
+                objects below it are pasted unlabelled, so it is kept low (as in the reference implementation).
         """
         super().__init__(dataset=dataset, pre_transform=pre_transform, p=p)
         self.beta = beta
+        self.num_areas = num_areas
+        self.ioa_thr = ioa_thr
 
     def _rand_bbox(self, width, height):
         """Generate random bbox for cut.
@@ -532,65 +520,112 @@ class CutMix(BaseMixTransform):
         y2 = np.clip(cy + cut_h // 2, 0, height)
         return x1, y1, x2, y2
 
+    @staticmethod
+    def _pixel_xyxy(labels):
+        """Boxes of ``labels`` as absolute xyxy pixels of its own image (converts its Instances in place)."""
+        h, w = labels["img"].shape[:2]
+        instances = labels["instances"]
+        instances.denormalize(w, h)
+        instances.convert_bbox("xyxy")
+        return instances.bboxes
+
     def _mix_transform(self, labels):
         """Apply CutMix.
+
         Args:
-            labels (dict): With 'mix_labels' (list of 1 dict).
+            labels (dict): With 'mix_labels' (list of 1 dict), both images of the same size.
         Returns:
-            (dict): Mixed labels.
-        """        
-        # Chuẩn hóa đầu vào
+            (dict): Mixed labels, or ``labels`` unchanged when no acceptable cut was drawn.
+        """
         img1 = np.atleast_3d(labels["img"])
         h, w = img1.shape[:2]
-        
-        labels2 = labels.pop("mix_labels")[0]
+        labels2 = labels["mix_labels"][0]
         img2 = np.atleast_3d(labels2["img"])
+        assert img2.shape[:2] == (h, w), f"CutMix needs images of one size, got {img2.shape[:2]} and {(h, w)}"
 
-        area = self._rand_bbox(w, h)
-        x1, y1, x2, y2 = map(int, area)
-        
-        # Lấy vùng patch từ ảnh 2
+        # Candidate cuts on background of image 1 only
+        boxes1 = self._pixel_xyxy(labels)
+        areas = np.array([self._rand_bbox(w, h) for _ in range(self.num_areas)], dtype=np.float32)
+        free = np.flatnonzero(bbox_ioa(areas, boxes1).sum(1) <= 0)
+        if len(free) == 0:
+            return labels
+        area = areas[np.random.choice(free)]
+
+        # Objects of image 2 visible enough in the cut
+        boxes2 = self._pixel_xyxy(labels2)
+        keep2 = np.flatnonzero(bbox_ioa(area[None], boxes2).squeeze(0) >= self.ioa_thr)
+        if len(keep2) == 0:
+            return labels
+
+        # Accepted: paste the pixels, then add the pasted objects clipped to the cut (ioa_thr > 0 leaves them area)
+        x1, y1, x2, y2 = area.astype(int)
         patch = img2[y1:y2, x1:x2]
-        # Nếu dán Patch Xám vào Nền Màu -> Nhân bản Patch lên
-        if img1.shape[2] == 3 and patch.shape[2] == 1:
-             patch = np.repeat(patch, 3, axis=2)
-        # Nếu dán Patch Màu vào Nền Xám -> Chuyển Patch sang Xám
-        elif img1.shape[2] == 1 and patch.shape[2] == 3:
-             patch = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY)
-             patch = np.atleast_3d(patch) # Giữ rank-3
-
-        # Gán
+        if img1.shape[2] == 3 and patch.shape[2] == 1:  # gray patch onto a color image
+            patch = np.repeat(patch, 3, axis=2)
+        elif img1.shape[2] == 1 and patch.shape[2] == 3:  # color patch onto a gray image
+            patch = np.atleast_3d(cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY))
         img1[y1:y2, x1:x2] = patch
         labels["img"] = img1
-        instances1 = labels['instances']
-        instances1.denormalize(w, h)
-        instances1.convert_bbox("xyxy")
-        ioa1 = bbox_ioa(np.array([area]), instances1.bboxes).squeeze(0)
-        if ioa1.sum() > 0:
-            return labels
-        instances2 = labels2['instances']
-        instances2.denormalize(w, h)
-        instances2.convert_bbox("xyxy")
-        ioa2 = bbox_ioa(np.array([area]), instances2.bboxes).squeeze(0)
-        indexes2 = np.nonzero(ioa2 >= 0.3)[0]  # Threshold 0.3 từ official variant cho partial paste
-        if len(indexes2) == 0:
-            return labels
-        bboxes2 = instances2.bboxes[indexes2]
-        cls2 = labels2["cls"][indexes2]
-        x1, y1, x2, y2 = map(int, area)
-        labels["img"][y1:y2, x1:x2] = labels2["img"][y1:y2, x1:x2]
-        bboxes2 += np.array([-x1, -y1, -x1, -y1])
-        np.clip(bboxes2, [0, 0, 0, 0], [x2 - x1, y2 - y1, x2 - x1, y2 - y1], out=bboxes2)
-        bboxes2 += np.array([x1, y1, x1, y1])
-        cat_bboxes = np.concatenate([instances1.bboxes, bboxes2], 0)
-        cat_cls = torch.cat([torch.tensor(labels["cls"]), torch.tensor(cls2)], 0)
-        cat_instances = Instances(cat_bboxes, bbox_format="xyxy", normalized=False)
-        cat_instances.convert_bbox("xywh")
-        cat_instances.normalize(w, h)
-        cat_instances.remove_zero_area_boxes()
-        labels['instances'] = cat_instances
-        labels["cls"] = cat_cls
+
+        pasted = labels2["instances"][keep2]  # xyxy pixels (see _pixel_xyxy), polygons included
+        pasted.add_padding(-x1, -y1)
+        pasted.clip(x2 - x1, y2 - y1)  # only what lies inside the cut was pasted
+        pasted.add_padding(x1, y1)
+        labels["instances"] = Instances.concatenate([labels["instances"], pasted])
+        labels["cls"] = np.concatenate(
+            [np.asarray(labels["cls"]).reshape(-1, 1), np.asarray(labels2["cls"]).reshape(-1, 1)[keep2]], 0
+        )
         return labels
+
+class CopyPaste(BaseTransform):
+    """Copy-paste augmentation, ``flip`` mode: objects of the image pasted back mirrored left-right.
+
+    The image (after Mosaic, before RandomPerspective) and its outlines are mirrored. A mirrored object is eligible if
+    it covers less than 30% of every existing box (box intersection over that box's area), so pasting it hides no
+    object. Of the ``n`` eligible ones, the ``round(p * n)`` that overlap existing boxes least are pasted: their
+    pixels, inside their mirrored outline, are copied from the mirrored image, and their mirrored box and outline are
+    added with their class. Needs polygon labels (outlines); images without them are left unchanged.
+    Same as the reference implementation's ``CopyPaste(mode="flip")``, the mode the official YOLO11 models used.
+
+    Attributes:
+        p (float): Share of the eligible objects that is pasted.
+    """
+
+    def __init__(self, p=0.5, mode="flip") -> None:
+        super().__init__()
+        if mode != "flip":
+            raise ValueError(f"copy_paste_mode '{mode}' is not supported; only 'flip' is implemented")
+        self.p = float(p)
+
+    def __call__(self, labels):
+        instances = labels["instances"]
+        if len(instances.segments) == 0 or self.p == 0:
+            return labels
+        im = labels["img"]
+        h, w = im.shape[:2]
+        instances.convert_bbox("xyxy")
+        instances.denormalize(w, h)
+
+        mirrored = deepcopy(instances)
+        mirrored.fliplr(w)
+        ioa = bbox_ioa(mirrored.bboxes, instances.bboxes)  # (mirrored, existing): share of each existing box covered
+        eligible = np.nonzero((ioa < 0.3).all(1))[0]
+        eligible = eligible[np.argsort(ioa.max(1)[eligible])]  # least overlapping first
+        chosen = eligible[: round(self.p * len(eligible))]
+        if len(chosen) == 0:
+            return labels
+
+        mask = np.zeros((h, w), np.uint8)
+        for j in chosen:
+            cv2.drawContours(mask, mirrored.segments[[j]].astype(np.int32), -1, 1, cv2.FILLED)
+        pasted = mask.astype(bool)
+        im[pasted] = cv2.flip(im, 1).reshape(im.shape)[pasted]  # reshape keeps a single channel axis
+        labels["img"] = im
+        labels["instances"] = Instances.concatenate([instances, mirrored[chosen]], axis=0)
+        cls = np.asarray(labels["cls"]).reshape(-1, 1)
+        labels["cls"] = np.concatenate([cls, cls[chosen]], axis=0)
+        return labels
+
 
 class RandomPerspective(BaseTransform):
     """Random perspective/affine transforms for detection.
@@ -709,39 +744,61 @@ class RandomPerspective(BaseTransform):
             h, w = self.pre_transform_shape
         else:
             h, w = labels["img"].shape[:2] 
-        instances.denormalize(w, h) 
+        instances.denormalize(w, h)
         instances.convert_bbox("xyxy")
         bboxes = instances.bboxes
-        n = len(bboxes)
-        # Transform points
-        if n:
-            xy = np.ones((n * 4, 3), dtype=bboxes.dtype)
-            xy[:, :2] = bboxes[:, [0, 1, 2, 3, 0, 3, 2, 1]].reshape(n * 4, 2)
-            xy = xy @ M.T
-            xy = (xy[:, :2] / xy[:, 2:3] if self.perspective else xy[:, :2]).reshape(n, 8)
-            
-            x = xy[:, [0, 2, 4, 6]]
-            y = xy[:, [1, 3, 5, 7]]
-            new_bboxes = np.stack((x.min(1), y.min(1), x.max(1), y.max(1))).T
+        segments = instances.segments
+        target_w, target_h = self.size
+        if len(segments):
+            # Warp the outlines and box what is visible of each: tighter than the warped box (under rotation,
+            # shear or a crop by the image border a box's corners overshoot the object)
+            new_bboxes, segments = self.apply_segments(segments, M)
+        else:
+            new_bboxes = self.apply_bboxes(bboxes, M)
+        new_bboxes[:, [0, 2]] = new_bboxes[:, [0, 2]].clip(0, target_w)  # clip to the output image
+        new_bboxes[:, [1, 3]] = new_bboxes[:, [1, 3]].clip(0, target_h)
+        if len(segments):
+            segments[..., 0] = segments[..., 0].clip(0, target_w)
+            segments[..., 1] = segments[..., 1].clip(0, target_h)
 
-            # Clip boxes to the NEW image size (self.size)
-            target_w, target_h = self.size
-            new_bboxes[:, [0, 2]] = new_bboxes[:, [0, 2]].clip(0, target_w)
-            new_bboxes[:, [1, 3]] = new_bboxes[:, [1, 3]].clip(0, target_h)
+        # Keep boxes that are still large enough relative to the source box at the sampled scale (zooming out alone
+        # is not a loss of area; clipping or distortion is). Visible-outline boxes may legitimately keep only a
+        # small share of the source box's area, hence the lower threshold with polygons, as in the reference.
+        i = RandomPerspective.box_candidates(bboxes.T * s, new_bboxes.T, area_thr=0.01 if len(segments) else 0.10)
+        instances.update(new_bboxes[i], segments[i] if len(segments) else None)
+        labels["cls"] = labels["cls"][i]
 
-            # Filter candidates against the source boxes at the sampled scale, so zooming out alone
-            # does not count as losing area; only clipping/distortion does
-            i = RandomPerspective.box_candidates(bboxes.T * s, new_bboxes.T)
-            
-            instances.update(new_bboxes[i])
-            labels["cls"] = labels["cls"][i]
-            
-            instances.convert_bbox("xywh")
-            if was_normalized:
-                instances.normalize(target_w, target_h)
-            instances.remove_zero_area_boxes()
-            
+        instances.convert_bbox("xywh")
+        if was_normalized:
+            instances.normalize(target_w, target_h)
         return labels
+
+    def apply_bboxes(self, bboxes, M):
+        """Warp xyxy boxes by ``M``: the box of their four warped corners."""
+        n = len(bboxes)
+        if n == 0:
+            return bboxes
+        xy = np.ones((n * 4, 3), dtype=bboxes.dtype)
+        xy[:, :2] = bboxes[:, [0, 1, 2, 3, 0, 3, 2, 1]].reshape(n * 4, 2)
+        xy = xy @ M.T
+        xy = (xy[:, :2] / xy[:, 2:3] if self.perspective else xy[:, :2]).reshape(n, 8)
+        x = xy[:, [0, 2, 4, 6]]
+        y = xy[:, [1, 3, 5, 7]]
+        return np.stack((x.min(1), y.min(1), x.max(1), y.max(1))).T.astype(bboxes.dtype)
+
+    def apply_segments(self, segments, M):
+        """Warp polygons ``(n, k, 2)`` by ``M``; returns the boxes of their visible points and the polygons clipped
+        to those boxes (reference implementation)."""
+        n, num = segments.shape[:2]
+        xy = np.ones((n * num, 3), dtype=segments.dtype)
+        xy[:, :2] = segments.reshape(-1, 2)
+        xy = xy @ M.T
+        xy = xy[:, :2] / xy[:, 2:3]  # exact for affine M too (third row 0 0 1)
+        segments = xy.reshape(n, -1, 2).astype(np.float32)
+        bboxes = np.stack([segment2box(seg, self.size[0], self.size[1]) for seg in segments], 0)
+        segments[..., 0] = segments[..., 0].clip(bboxes[:, 0:1], bboxes[:, 2:3])
+        segments[..., 1] = segments[..., 1].clip(bboxes[:, 1:2], bboxes[:, 3:4])
+        return bboxes, segments
 
     @staticmethod
     def box_candidates(box1, box2, wh_thr=2, ar_thr=100, area_thr=0.1, eps=1e-16):
@@ -852,7 +909,6 @@ class RandomFlip(BaseTransform):
             
         instances.convert_bbox("xywh")
         instances.normalize(w, h)
-        instances.remove_zero_area_boxes()
         return labels
 
     def __call__(self, labels):
@@ -925,8 +981,10 @@ class LetterBox(BaseTransform):
             dh /= 2
         if shape[::-1] != new_unpad:  # resize if needed
             img = cv2.resize(img, new_unpad, interpolation=cv2.INTER_LINEAR)
-        top, bottom = int(round(dh - 0.1)), int(round(dh + 0.1))
-        left, right = int(round(dw - 0.1)), int(round(dw + 0.1))
+        # Centered: half the padding on each side (dw, dh were halved above). Otherwise all of it bottom/right, so the
+        # image keeps its top-left corner at (0, 0) and the output is exactly new_shape.
+        top, bottom = (int(round(dh - 0.1)), int(round(dh + 0.1))) if self.center else (0, int(round(dh)))
+        left, right = (int(round(dw - 0.1)), int(round(dw + 0.1))) if self.center else (0, int(round(dw)))
         # Tự động tạo tuple value dựa trên số kênh của ảnh (1 hoặc 3)
         # Nếu ảnh 1 kênh -> value=(0,), nếu 3 kênh -> value=(0,0,0)
         c = img.shape[2] if len(img.shape) == 3 else 1
@@ -952,10 +1010,9 @@ class LetterBox(BaseTransform):
             instances.denormalize(ori_w, ori_h)  # denorm with ori w, h (note: denormalize expects w, h order)
             instances.scale(*ratio)  # scale abs coords with resize ratio
             instances.add_padding(padw, padh)  # add abs pad to coords (shift)
-            instances.clip(new_w, new_h)  # clip to new w, h (abs)
+            instances.clip(new_w, new_h)  # clip to new w, h (abs); boxes keep their area, so none is dropped
             if was_normalized:
                 instances.normalize(new_w, new_h)  # norm with new w, h
-            instances.remove_zero_area_boxes()
             if isinstance(ratio, float):
                 ratio = (ratio, ratio)
             # Accumulate ratio with existing ratio from Preprocessor

@@ -6,9 +6,11 @@ from pathlib import Path
 import tqdm as TQDM
 from itertools import repeat
 import torch.nn.functional as F
-from PIL import Image, ImageOps
 
-from yolo11.utils.bbox_utils import xywh2xyxy, xyxy2xywh, xyxy2ltwh, ltwh2xyxy, ltwh2xywh, xywh2ltwh
+from yolo11.data.image_io import normalize_intensity, read_raw, to_model_channels
+from yolo11.utils.bbox_utils import (
+    ltwh2xywh, ltwh2xyxy, resample_segments, xywh2ltwh, xywh2xyxy, xyxy2ltwh, xyxy2xywh,
+)
 
 _formats = ["xyxy", "xywh", "ltwh"]
 
@@ -26,6 +28,7 @@ class Preprocessor:
         augment: bool,
         channels: int,
         prefix: str,
+        intensity_range: list[float] | None = None,
     ):
         self.im_files = im_files
         self.labels = labels
@@ -37,11 +40,13 @@ class Preprocessor:
         self.cache = cache.lower() if isinstance(cache, str) else "ram" if cache is True else None
         self.augment = augment
         self.channels = channels
-        self.cv2_flag = cv2.IMREAD_GRAYSCALE if self.channels == 1 else cv2.IMREAD_COLOR
+        self.intensity_range = intensity_range  # raw values mapped to 0..255, see data/image_io.py
         self.prefix = prefix
         self.ni = len(self.labels)
         self.ims, self.im_hw0, self.im_hw = [None] * self.ni, [None] * self.ni, [None] * self.ni
-        self.npy_files = [Path(f).with_suffix(".npy") for f in self.im_files]
+        # Disk cache holds the decoded raw image (bit depth kept), so it serves any intensity_range and channel count.
+        # The ".raw.npy" name keeps caches written by older versions (8-bit, possibly differently decoded) unused.
+        self.npy_files = [Path(f).with_suffix(".raw.npy") for f in self.im_files]
         self.buffer = []
         self.max_buffer_length = min((self.ni, self.batch_size * 8, 1000)) if self.augment else 0
         if self.rect:
@@ -92,68 +97,46 @@ class Preprocessor:
         pbar.close()
 
     def cache_images_to_disk(self, i: int) -> None:
-        """Save to npy."""
+        """Save the decoded raw image to its ``.raw.npy`` file."""
         f = self.npy_files[i]
         if not f.exists():
-            np.save(f.as_posix(), cv2.imread(self.im_files[i], self.cv2_flag))
+            np.save(f.as_posix(), read_raw(self.im_files[i]))
 
-    def load_image(self, i: int, rect_mode: bool = True) -> tuple[np.ndarray, tuple[int, int], tuple[int, int]]:
-        """Load image"""
+    def load_image(self, i: int) -> tuple[np.ndarray, tuple[int, int], tuple[int, int]]:
+        """Load image ``i`` with its long side resized to ``imgsz``, aspect ratio kept.
+
+        This is the scale of every image in training and validation alike, and the one ``LetterBox`` gives an image at
+        inference: same ratio, same rounding, same interpolation, so validation sees the pixels deployment sees.
+        Rectangular batches (``rect``) only decide how much padding ``LetterBox`` adds around it; resizing to fill
+        the batch shape instead would score the model on objects larger than it was trained and deployed on.
+
+        Returns:
+            (np.ndarray): The image, (H, W, C).
+            (tuple[int, int]): Original (h, w).
+            (tuple[int, int]): Resized (h, w).
+        """
         im, f, fn = self.ims[i], self.im_files[i], self.npy_files[i]
         if im is None:
+            raw = None
             if fn.exists():
-                # Cache NPY (Luôn là BGR do cv2.imread tạo ra)
                 try:
-                    im = np.load(fn)
-                    if self.channels == 3:
-                        # Nếu cần 3 kênh:
-                        if len(im.shape) == 2:  # Nếu cache là xám -> Giả lập RGB
-                            im = cv2.cvtColor(im, cv2.COLOR_GRAY2RGB)
-                        else: # Nếu cache là màu (BGR) -> Đổi sang RGB
-                            im = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
-                    elif self.channels == 1:
-                         # Nếu cần 1 kênh:
-                         if len(im.shape) == 3: # Nếu cache là màu -> Đổi sang Xám
-                            im = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+                    raw = np.load(fn)
                 except Exception as e:
-                    print(f"WARNING: Corrupted cache {fn}, fallback to PIL. Error: {e}")
-                    im = None 
-            
-            if im is None:
-                # Ảnh gốc PIL (Luôn là RGB hoặc L)
-                pil_im = Image.open(f)
-                pil_im = ImageOps.exif_transpose(pil_im)
-                
-                # Ép kiểu theo config
-                if self.channels == 1:
-                    pil_im = pil_im.convert('L') # Bắt buộc ra Grayscale
-                    im = np.array(pil_im)
-                else: 
-                    pil_im = pil_im.convert('RGB') # Bắt buộc ra RGB
-                    im = np.array(pil_im)
-
-            if im is None:
-                raise FileNotFoundError(f"Image Not Found {f}")
+                    print(f"WARNING: corrupt cache {fn}, decoding the image instead: {e}")
+            # The same decoding, intensity mapping and channel conversion as inference (data/image_io.py)
+            im = to_model_channels(normalize_intensity(read_raw(f) if raw is None else raw, self.intensity_range),
+                                   self.channels)
             h0, w0 = im.shape[:2]
-            if rect_mode and self.rect:
-                bs = self.batch_shapes[self.batch[i]] if hasattr(self, 'batch') else (self.imgsz, self.imgsz)
-                r = min(bs[0] / h0, bs[1] / w0)
-                if r != 1:
-                    w, h = min(math.ceil(w0 * r), bs[1]), min(math.ceil(h0 * r), bs[0])
-                    im = cv2.resize(im, (w, h), interpolation=cv2.INTER_LINEAR)
-            else:
-                r = self.imgsz / max(h0, w0)
-                if r != 1:
-                    w, h = (min(math.ceil(w0 * r), self.imgsz), min(math.ceil(h0 * r), self.imgsz))
-                    im = cv2.resize(im, (w, h), interpolation=cv2.INTER_LINEAR)
-            
-            # Đảm bảo tensor luôn là 3 chiều (H, W, C) cho PyTorch
-            if im.ndim == 2:
+            r = min(self.imgsz / h0, self.imgsz / w0)  # as LetterBox computes it
+            size = (max(int(round(w0 * r)), 1), max(int(round(h0 * r)), 1))  # (w, h), rounded as LetterBox does
+            if size != (w0, h0):
+                im = cv2.resize(im, size, interpolation=cv2.INTER_LINEAR)
+            if im.ndim == 2:  # cv2.resize drops a single channel axis
                 im = im[..., None]
             if self.augment:
                 self.ims[i], self.im_hw0[i], self.im_hw[i] = im, (h0, w0), im.shape[:2]
                 self.buffer.append(i)
-                # Quản lý bộ nhớ FIFO
+                # FIFO: keep at most max_buffer_length decoded images (all of them with the RAM cache)
                 if len(self.buffer) >= self.max_buffer_length:
                     j = self.buffer.pop(0)
                     if self.cache != "ram":
@@ -162,17 +145,32 @@ class Preprocessor:
 
         return self.ims[i], self.im_hw0[i], self.im_hw[i]
 
+SEGMENT_POINTS = 1000  # points every polygon is resampled to, as in the reference implementation
+
+
 class Instances:
-    
+    """Boxes of one image, with their polygons when the labels have them.
+
+    ``segments`` is ``(N, SEGMENT_POINTS, 2)`` for polygon labels and ``(0, SEGMENT_POINTS, 2)`` for box labels. Every
+    geometric operation applies to both, and every selection keeps them in step, so polygon ``i`` always outlines box
+    ``i``. Transforms use the polygons to recompute boxes after warping (the box of the visible outline is tighter
+    than a warped box) and CopyPaste uses them as masks; detection itself only uses the boxes.
+    """
+
     def __init__(
         self,
         bboxes: np.ndarray,
+        segments: np.ndarray | None = None,
         bbox_format: str = "xywh",
         normalized: bool = True,
     ) -> None:
-        """Initialize with bboxes."""
         bboxes = np.array(bboxes) if not isinstance(bboxes, np.ndarray) else bboxes
         self._bboxes = Bboxes(bboxes=bboxes, format=bbox_format)
+        if segments is None or len(segments) == 0:
+            segments = np.zeros((0, SEGMENT_POINTS, 2), dtype=np.float32)
+        assert segments.ndim == 3 and segments.shape[-1] == 2, f"segments must be (N, points, 2), got {segments.shape}"
+        assert len(segments) in (0, len(self._bboxes)), f"{len(segments)} segments for {len(self._bboxes)} boxes"
+        self.segments = segments
         self.normalized = normalized
 
     def convert_bbox(self, format: str) -> None:
@@ -184,17 +182,22 @@ class Instances:
         """Calculate the area of bounding boxes."""
         return self._bboxes.areas()
 
-    def scale(self, scale_w: float, scale_h: float):
-        """Scale coordinates by given factors."""
+    def scale(self, scale_w: float, scale_h: float, bbox_only: bool = False):
+        """Scale absolute coordinates (normalized ones are unchanged by a resize)."""
         if self.normalized:
-            return  # Skip mul if normalized (proportions unchanged after resize)
+            return
         self._bboxes.mul((scale_w, scale_h, scale_w, scale_h))
+        if not bbox_only:
+            self.segments[..., 0] *= scale_w
+            self.segments[..., 1] *= scale_h
 
     def denormalize(self, w: int, h: int) -> None:
         """Convert normalized to absolute."""
         if not self.normalized:
             return
         self._bboxes.mul((w, h, w, h))
+        self.segments[..., 0] *= w
+        self.segments[..., 1] *= h
         self.normalized = False
 
     def normalize(self, width: int, height: int) -> None:
@@ -202,51 +205,68 @@ class Instances:
         if self.normalized:
             return
         self._bboxes.mul((1 / width, 1 / height, 1 / width, 1 / height))
+        self.segments[..., 0] /= width
+        self.segments[..., 1] /= height
         self.normalized = True
 
     def add_padding(self, padw: int, padh: int) -> None:
-        """Add padding to coordinates."""
+        """Shift absolute coordinates."""
         if self.normalized:
             raise ValueError("add_padding on normalized requires img_w, img_h; denormalize first or pass sizes")
         self._bboxes.add((padw, padh, padw, padh))
+        self.segments[..., 0] += padw
+        self.segments[..., 1] += padh
 
     def flipud(self, h: int) -> None:
         """Flip vertically."""
         if self.normalized:
             h = 1
         self._bboxes.flipud(h)
+        self.segments[..., 1] = h - self.segments[..., 1]
 
     def fliplr(self, w: int) -> None:
         """Flip horizontally."""
         if self.normalized:
             w = 1
         self._bboxes.fliplr(w)
+        self.segments[..., 0] = w - self.segments[..., 0]
 
     def clip(self, w: int, h: int) -> None:
-        """Clip to boundaries."""
+        """Clip boxes and polygons to the image. Never removes instances (their count must match the labels' ``cls``)."""
         if self.normalized:
             w, h = 1, 1
         self._bboxes.clip(w, h)
-        self.remove_zero_area_boxes()  # Sửa: thêm remove sau clip
+        self.segments[..., 0] = self.segments[..., 0].clip(0, w)
+        self.segments[..., 1] = self.segments[..., 1].clip(0, h)
 
     def remove_zero_area_boxes(self) -> np.ndarray:
-        """Remove zero-area boxes."""
+        """Remove zero-area boxes (and their polygons) and return the boolean mask of kept instances.
+
+        The caller must apply the mask to every per-box array it holds (``cls``), or boxes and classes fall out of step.
+        """
         good = self.bbox_areas > 0
         if not all(good):
             self._bboxes.bboxes = self._bboxes.bboxes[good]
+            if len(self.segments):
+                self.segments = self.segments[good]
         return good
 
-    def update(self, bboxes: np.ndarray):
-        """Update bboxes."""
+    def update(self, bboxes: np.ndarray, segments: np.ndarray | None = None):
+        """Replace the boxes (and the polygons, when given; they must stay one per box)."""
         self._bboxes = Bboxes(bboxes=bboxes, format=self._bboxes.format)
+        if segments is not None:
+            self.segments = segments
+        assert len(self.segments) in (0, len(self._bboxes)), "boxes and segments out of step"
 
-    def __getitem__(self, index: int | np.ndarray | slice) -> 'Instances':
-        """Retrieve instance(s)."""
-        bboxes = self.bboxes[index]
-        bbox_format = self._bboxes.format
+    def __getitem__(self, index) -> "Instances":
+        """Retrieve instance(s); an integer index keeps the leading axis."""
+        if isinstance(index, (int, np.integer)):
+            index = [int(index)]
+        segments = self.segments[index] if len(self.segments) else self.segments
         return Instances(
-            bboxes=bboxes,
-            bbox_format=bbox_format,
+            bboxes=self.bboxes[index],
+            segments=segments,
+            bbox_format=self._bboxes.format,
             normalized=self.normalized,
         )
 
@@ -254,18 +274,22 @@ class Instances:
         return len(self.bboxes)
 
     @classmethod
-    def concatenate(cls, instances_list: list['Instances'], axis=0) -> 'Instances':
-        """Concatenate Instances."""
+    def concatenate(cls, instances_list: list["Instances"], axis=0) -> "Instances":
+        """Concatenate Instances (all with polygons, or all without: a mix cannot stay one polygon per box)."""
         assert isinstance(instances_list, (list, tuple))
         if not instances_list:
-            return cls(np.empty(0))
+            return cls(np.empty((0, 4)))
         assert all(isinstance(instance, Instances) for instance in instances_list)
         if len(instances_list) == 1:
             return instances_list[0]
         bbox_format = instances_list[0]._bboxes.format
         normalized = instances_list[0].normalized
         cat_boxes = np.concatenate([ins.bboxes for ins in instances_list], axis=axis)
-        return cls(cat_boxes, bbox_format=bbox_format, normalized=normalized)
+        non_empty = [ins for ins in instances_list if len(ins)]
+        if any(len(ins.segments) for ins in non_empty) and not all(len(ins.segments) for ins in non_empty):
+            raise ValueError("Cannot concatenate instances with and without segments")
+        cat_segments = np.concatenate([ins.segments for ins in instances_list], axis=axis)
+        return cls(cat_boxes, cat_segments, bbox_format=bbox_format, normalized=normalized)
 
     @property
     def bboxes(self) -> np.ndarray:
@@ -384,10 +408,13 @@ class Bboxes:
         return Bboxes(b, format=self.format)
 
 def update_labels_info(label: dict) -> dict:
+    """Turn a cached label (boxes, raw polygons) into ``Instances``, polygons resampled to SEGMENT_POINTS points."""
     bboxes = label.pop("bboxes")
+    segments = label.pop("segments", [])
     bbox_format = label.pop("bbox_format")
     normalized = label.pop("normalized")
-    label["instances"] = Instances(bboxes, bbox_format=bbox_format, normalized=normalized)
+    segments = np.stack(resample_segments(segments, n=SEGMENT_POINTS), axis=0) if len(segments) else None
+    label["instances"] = Instances(bboxes, segments, bbox_format=bbox_format, normalized=normalized)
     return label
 
 def scale_img(img, ratio=1.0, same_shape=False, gs=32, value=0.447):

@@ -19,7 +19,7 @@ def get_logger(name: str, log_file: str = None, log_level: str = 'INFO') -> logg
     if log_file:
         log_path = Path(log_file)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.FileHandler(log_file)
+        file_handler = logging.FileHandler(log_file, encoding="utf-8")  # not the locale's (cp1252 on Windows)
         file_handler.setLevel(logging.DEBUG)
     
     # Formatter

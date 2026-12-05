@@ -85,6 +85,7 @@ def export_model(
         "batch": batch,
         "imgsz": [h, w],
         "channels": channels,
+        "intensity_range": getattr(model, "intensity_range", None),
         "names": dict(enumerate(names)) if isinstance(names, (list, tuple)) else dict(names),
         "dynamic": dynamic,
         "half": half,

@@ -58,6 +58,8 @@ perspective: 0.0 # (float) Image perspective transform (+/- fraction).
 # Mixing
 mixup: 0.1 # (float) Probability of applying Mixup (blending 2 images).
 cutmix: 0.0 # (float) Probability of applying CutMix.
+copy_paste: 0.0 # (float) Share of an image's objects pasted back mirrored (CopyPaste); needs polygon labels.
+copy_paste_mode: flip # (str) CopyPaste mode; only 'flip' (mirrored objects of the same image).
 
 # Color Space
 hsv_h: 0.015 # (float) HSV Hue augmentation fraction.

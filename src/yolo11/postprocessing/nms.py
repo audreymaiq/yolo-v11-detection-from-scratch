@@ -38,7 +38,9 @@ def non_max_suppression(
         labels (list[list[Union[int, float, torch.Tensor]]]): A priori labels for each image.
         max_det (int): Maximum number of detections to keep per image.
         nc (int): Number of classes. Indices after this are considered masks.
-        max_time_img (float): Maximum time in seconds for processing one image.
+        max_time_img (float): Expected time in seconds per image; a warning is issued (once) when the batch takes
+            longer than ``2 + max_time_img * batch_size`` seconds. All images are still processed: dropping the rest
+            would silently return no detections for them, which corrupts both predictions and evaluation.
         max_nms (int): Maximum number of boxes for NMS.
         max_wh (int): Maximum box width and height in pixels.
         rotated (bool): Whether to handle Oriented Bounding Boxes (OBB).
@@ -81,6 +83,7 @@ def non_max_suppression(
         prediction[..., :4] = xywh2xyxy(prediction[..., :4])  # xywh to xyxy
 
     t = time.time()
+    warned = False
     output = [torch.zeros((0, 6 + extra), device=prediction.device)] * bs
     keepi = [torch.zeros((0, 1), device=prediction.device)] * bs  # to store the kept idxs
     for xi, (x, xk) in enumerate(zip(prediction, xinds)):  # image index, (preds, preds indices)
@@ -154,9 +157,9 @@ def non_max_suppression(
         output[xi] = x[i]
         if return_idxs:
             keepi[xi] = xk[i].view(-1)
-        if (time.time() - t) > time_limit:
-            warnings.warn(f"NMS time limit {time_limit:.3f}s exceeded")
-            break  # time limit exceeded
+        if not warned and (time.time() - t) > time_limit:
+            warnings.warn(f"NMS is slow: more than {time_limit:.3f}s for this batch (all images are still processed)")
+            warned = True
 
     return (output, keepi) if return_idxs else output
 

@@ -1,7 +1,6 @@
 import os
 import gc
 import glob
-import cv2
 import torch
 import hashlib
 import logging
@@ -16,12 +15,14 @@ from PIL import Image, ImageOps
 from torch.utils.data import Dataset
 
 from yolo11.data.augment import Compose, Format, LetterBox, v8_transforms
-from yolo11.data.preprocessor import Preprocessor, update_labels_info, Instances
-from yolo11.utils.bbox_utils import segments2boxes
+from yolo11.data.image_io import read_raw
+from yolo11.data.preprocessor import Preprocessor, update_labels_info
+from yolo11.utils.bbox_utils import segments2boxes, xywh2xyxy, xyxy2xywh
 
 LOGGER = logging.getLogger(__name__)
 
 IMG_FORMATS = {"bmp", "dng", "jpeg", "jpg", "mpo", "png", "tif", "tiff", "webp", "pfm", "heic"} 
+CACHE_VERSION = 3  # bump when verify_image_label changes the labels it produces, so older caches are rebuilt
 
 def build_yolo_dataset(
     cfg,
@@ -98,6 +99,7 @@ class YOLODataset(Dataset):
             augment,
             self.channels,
             self.prefix,
+            intensity_range=data.get("intensity_range"),
         )
         self.im_files = self.preprocessor.im_files
         self.labels = self.preprocessor.labels
@@ -141,7 +143,7 @@ class YOLODataset(Dataset):
             results.append(verify_image_label(args))
         msgs = []
         pbar = TQDM.tqdm(results, desc=desc, total=total)
-        for im_file, lb, shape, nm_f, nf_f, ne_f, nc_f, msg in pbar:
+        for im_file, lb, shape, segments, nm_f, nf_f, ne_f, nc_f, msg in pbar:
             nm += nm_f
             nf += nf_f
             ne += ne_f
@@ -154,6 +156,7 @@ class YOLODataset(Dataset):
                     "shape": shape,
                     "cls": lb[:, 0:1],
                     "bboxes": lb[:, 1:],
+                    "segments": segments,  # one (k, 2) polygon per box, or [] for box labels
                     "normalized": True,
                     "bbox_format": "xywh",
                 })
@@ -162,6 +165,7 @@ class YOLODataset(Dataset):
         if msgs:
             LOGGER.warning("\n".join(msgs))
         x["hash"] = get_hash(self.label_files + self.im_files)
+        x["version"] = CACHE_VERSION
         x["results"] = nf, nm, ne, nc, len(self.im_files)
         save_cache_file(path, x)
         return x
@@ -173,6 +177,7 @@ class YOLODataset(Dataset):
         try:
             cache = load_cache_file(cache_path)
             assert cache["hash"] == get_hash(self.label_files + self.im_files)  # dataset unchanged
+            assert cache.get("version") == CACHE_VERSION  # labels verified by the current rules
             exists = True
         except Exception:
             cache = self.cache_labels(cache_path)
@@ -181,11 +186,22 @@ class YOLODataset(Dataset):
         if exists:
             d = f"Scanning {cache_path}... {nf} images, {nm + ne} backgrounds, {nc} corrupt"
             TQDM.tqdm(None, desc=self.prefix + d, total=n, initial=n)
-        cache.pop("hash")  # loại pop
+        cache.pop("hash")
+        cache.pop("version", None)
         labels = cache["labels"]
         self.im_files = [lb["im_file"] for lb in labels]
-        lengths = ((len(lb["cls"]), len(lb["bboxes"])) for lb in labels)
-        len_cls, len_boxes = (sum(x) for x in zip(*lengths))
+        len_boxes = sum(len(lb["bboxes"]) for lb in labels)
+        len_segments = sum(len(lb["segments"]) for lb in labels)
+        if len_segments and len_segments != len_boxes:
+            # Some images have polygon labels and others box labels. Instances of different images are combined
+            # (Mosaic, MixUp), which needs one polygon per box everywhere, so the polygons are dropped (as the
+            # reference implementation does) and the dataset is used as a box dataset.
+            LOGGER.warning(
+                f"{self.prefix}{len_segments} polygons for {len_boxes} boxes: the dataset mixes polygon and box label "
+                "files, so only boxes are used (no CopyPaste, boxes not refitted to warped outlines)."
+            )
+            for lb in labels:
+                lb["segments"] = []
         return labels
     
     def build_transforms(self, hyp: dict | None = None) -> Compose:
@@ -236,9 +252,12 @@ class YOLODataset(Dataset):
             if include_class is not None:
                 cls = self.labels[i]["cls"]
                 bboxes = self.labels[i]["bboxes"]
+                segments = self.labels[i]["segments"]
                 j = (cls == include_class_array).any(1)
                 self.labels[i]["cls"] = cls[j]
                 self.labels[i]["bboxes"] = bboxes[j]
+                if len(segments):
+                    self.labels[i]["segments"] = [seg for seg, keep in zip(segments, j) if keep]
             if self.single_cls:
                 self.labels[i]["cls"][:, 0] = 0
     
@@ -249,7 +268,7 @@ class YOLODataset(Dataset):
     def get_image_and_label(self, index: int) -> dict[str, Any]:
         label = deepcopy(self.labels[index])
         label.pop("shape", None)
-        label["img"], label["ori_shape"], label["resized_shape"] = self.preprocessor.load_image(index, rect_mode=self.rect)
+        label["img"], label["ori_shape"], label["resized_shape"] = self.preprocessor.load_image(index)
         label["ratio_pad"] = (
             (
                 label["resized_shape"][0] / label["ori_shape"][0],
@@ -259,7 +278,6 @@ class YOLODataset(Dataset):
         )
         if self.rect:
             label["rect_shape"] = self.batch_shapes[self.batch[index]]
-        label["instances"] = Instances(label["bboxes"], bbox_format="xywh", normalized=True)
         return update_labels_info(label)
     
     def close_mosaic(self, hyp: dict[str, Any] | Any) -> None:
@@ -274,8 +292,9 @@ class YOLODataset(Dataset):
         set_hyp_attr(hyp, "mosaic", 0.0)
         set_hyp_attr(hyp, "mixup", 0.0)
         set_hyp_attr(hyp, "cutmix", 0.0)
+        set_hyp_attr(hyp, "copy_paste", 0.0)
         self.transforms = self.build_transforms(hyp=hyp)
-        LOGGER.info("Mosaic, MixUp, and CutMix augmentations have been disabled.")
+        LOGGER.info("Mosaic, MixUp, CutMix and CopyPaste augmentations have been disabled.")
 
     def __len__(self) -> int:
         return len(self.labels)
@@ -319,9 +338,18 @@ def img2label_paths(img_paths: list[str]) -> list[str]:
     return [sb.join(x.rsplit(sa, 1)).rsplit(".", 1)[0] + ".txt" for x in img_paths]
 
 def verify_image_label(args: tuple) -> list:
-    """Verify one image-label pair."""
+    """Verify one image-label pair.
+
+    A label line is ``class cx cy w h`` (box) or ``class x1 y1 x2 y2 x3 y3 ...`` (polygon, at least 3 points), all
+    normalized. A file with any polygon line is a polygon file: each box line in it becomes the 4-corner polygon of
+    that box, so every box keeps a polygon (the reference reshapes such a line into a 2-point "polygon" instead).
+
+    Returns:
+        (list): im_file, labels (n, 5) [class, xywh], shape (h, w), segments (list of n (k, 2) polygons, or [] for
+            box labels), missing, found, empty, corrupt counts, message.
+    """
     im_file, lb_file, prefix, num_cls, single_cls = args
-    nm, nf, ne, nc, msg = 0, 0, 0, 0, ""
+    nm, nf, ne, nc, msg, segments = 0, 0, 0, 0, "", []
     try:
         im = Image.open(im_file)
         im.verify()
@@ -340,13 +368,14 @@ def verify_image_label(args: tuple) -> list:
         if os.path.isfile(lb_file):
             nf = 1
             with open(lb_file, encoding="utf-8") as f:
-                lb = [x.split() for x in f.read().strip().splitlines() if len(x)]
-                if any(len(x) > 6 for x in lb):  # polygon (segmentation) labels: use their bounding boxes
-                    classes = np.array([x[0] for x in lb], dtype=np.float32)
-                    segments = [np.array(x[1:], dtype=np.float32).reshape(-1, 2) for x in lb]
-                    lb = np.concatenate((classes.reshape(-1, 1), segments2boxes(segments)), 1)
-                lb = np.array(lb, dtype=np.float32)
-            if nl := len(lb):
+                rows = [x.split() for x in f.read().strip().splitlines() if len(x)]
+            if any(len(x) > 6 for x in rows):  # polygon labels: boxes are their bounds
+                segments = [_row_polygon(x) for x in rows]
+                classes = np.array([x[0] for x in rows], dtype=np.float32)
+                lb = np.concatenate((classes.reshape(-1, 1), segments2boxes(segments)), 1)
+            else:
+                lb = np.array(rows, dtype=np.float32)
+            if len(lb):
                 assert lb.shape[1] == 5, f"labels require 5 columns, {lb.shape[1]} columns detected"
                 points = lb[:, 1:]
                 assert points.max() <= 1.01, f"non-normalized or out of bounds coordinates {points[points > 1.01]}"
@@ -357,22 +386,69 @@ def verify_image_label(args: tuple) -> list:
                     f"Label class {int(max_cls)} exceeds dataset class count {num_cls}. "
                     f"Possible class labels are 0-{num_cls - 1}"
                 )
+                lb, segments, notes = _clip_to_image(lb, segments)
                 _, i = np.unique(lb, axis=0, return_index=True)
-                if len(i) < nl:
+                if len(i) < len(lb):
+                    notes.append(f"{len(lb) - len(i)} duplicate labels removed")
                     lb = lb[i]
-                    msg = f"{prefix}{im_file}: {nl - len(i)} duplicate labels removed"
+                    if segments:
+                        segments = [segments[k] for k in i]
+                if notes:
+                    msg = f"{msg}; {', '.join(notes)}" if msg else f"{prefix}{im_file}: {', '.join(notes)}"
             else:
                 ne = 1
-                lb = np.zeros((0, 5), dtype=np.float32)
+                lb, segments = np.zeros((0, 5), dtype=np.float32), []
         else:
             nm = 1
             lb = np.zeros((0, 5), dtype=np.float32)
-        lb = lb[:, :5]
-        return im_file, lb, shape, nm, nf, ne, nc, msg
+        return im_file, lb[:, :5], shape, segments, nm, nf, ne, nc, msg
     except Exception as e:
         nc = 1
         msg = f"{prefix}{im_file}: ignoring corrupt image/label: {e}"
-        return [None, None, None, nm, nf, ne, nc, msg]
+        return [None, None, None, None, nm, nf, ne, nc, msg]
+
+
+def _row_polygon(row: list[str]) -> np.ndarray:
+    """Polygon (k, 2) of one label line: its points, or the 4 corners of a box line."""
+    values = np.array(row[1:], dtype=np.float32)
+    if len(values) == 4:  # a box line among polygon lines
+        cx, cy, w, h = values
+        return np.array([[cx - w / 2, cy - h / 2], [cx + w / 2, cy - h / 2], [cx + w / 2, cy + h / 2],
+                         [cx - w / 2, cy + h / 2]], dtype=np.float32)
+    assert len(values) % 2 == 0 and len(values) >= 6, f"a polygon needs x y pairs, at least 3 points: {row}"
+    return values.reshape(-1, 2)
+
+
+def _clip_to_image(lb: np.ndarray, segments: list[np.ndarray] | None = None) -> tuple[np.ndarray, list, list[str]]:
+    """Restrict normalized ``class cx cy w h`` labels (and their polygons) to the image; drop those with no area.
+
+    Coordinates may overshoot ``[0, 1]`` by the tolerance ``verify_image_label`` accepts; only the part of a box inside
+    the image shows the object, so that is the box. A box with no area left (``w`` or ``h`` of 0, or lying entirely in
+    the overshoot) marks no pixels: no prediction can match it and it gives the assigner no anchor, so it is not an
+    object. Dropping such boxes here, with their class and polygon, keeps every later transform free to assume boxes
+    have area. A clipped box's polygon has its points clipped too: the bounds of the clipped points are the clipped
+    box, so box and polygon still agree. Rows already inside the image are returned unchanged (bit for bit), so clean
+    datasets keep their fingerprint. Labels written with 6 decimals put edges touching the border up to ~1e-6 past it
+    by rounding alone; that is not an overshoot (the pixel-space clip in the transforms absorbs it), so only larger
+    excursions are clipped here.
+    """
+    eps = 1e-6
+    segments = list(segments or [])
+    notes = []
+    xyxy = xywh2xyxy(lb[:, 1:])
+    outside = ((xyxy < -eps) | (xyxy > 1 + eps)).any(1)
+    if outside.any():
+        lb[outside, 1:] = xyxy2xywh(xyxy[outside].clip(0, 1))
+        for k in np.flatnonzero(outside) if segments else ():
+            segments[k] = segments[k].clip(0, 1)
+        notes.append(f"{int(outside.sum())} boxes clipped to the image")
+    visible = (lb[:, 3] > 0) & (lb[:, 4] > 0)
+    if not visible.all():
+        notes.append(f"{int((~visible).sum())} boxes without visible area removed")
+        lb = lb[visible]
+        if segments:
+            segments = [seg for seg, keep in zip(segments, visible) if keep]
+    return lb, segments, notes
 
 
 def _exif_jpeg(im_file: str | Path) -> Image.Image:
@@ -398,7 +474,7 @@ def exif_size(img: Image.Image) -> tuple[int, int]:
     try:
         exif = img.tag_v2 if img.format == "TIFF" else img.getexif()  # TIFF tags stay readable after verify()
         if exif.get(274) in {5, 6, 7, 8}:  # swap w and h; WebP/TIFF vary by cv2/Pillow version, so decode those
-            s = s[::-1] if img.format in {"JPEG", "MPO", "PNG", "AVIF"} else cv2.imread(img.filename).shape[1::-1]
+            s = s[::-1] if img.format in {"JPEG", "MPO", "PNG", "AVIF"} else read_raw(img.filename).shape[1::-1]
     except Exception:
         pass
     return s

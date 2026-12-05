@@ -5,6 +5,8 @@ from typing import Any
 
 import yaml
 
+from yolo11.data.image_io import check_intensity_range
+
 
 def load_data_config(file: str | Path, channels: int | None = None, single_cls: bool = False) -> dict[str, Any]:
     """Load a dataset YAML and resolve its split paths to absolute paths.
@@ -25,6 +27,7 @@ def load_data_config(file: str | Path, channels: int | None = None, single_cls: 
     elif "names" in data and "nc" not in data:
         data["nc"] = len(data["names"])
     data["channels"] = channels or data.get("channels", 3)
+    data["intensity_range"] = check_intensity_range(data.get("intensity_range"))  # see data/image_io.py
 
     root = Path(data.get("path") or file.parent)
     if not root.is_absolute():
@@ -36,6 +39,9 @@ def load_data_config(file: str | Path, channels: int | None = None, single_cls: 
                 data[k] = str((root / data[k]).resolve())
             else:
                 data[k] = [str((root / x).resolve()) for x in data[k]]
+
+    if data.get("coco_annotations"):  # COCO ground truth for pycocotools (evaluation/coco.py)
+        data["coco_annotations"] = str((root / data["coco_annotations"]).resolve())
 
     if single_cls:
         data["names"] = {0: "item"}

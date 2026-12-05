@@ -11,10 +11,11 @@ import os
 
 from yolo11.data.yolo_dataset import build_yolo_dataset
 from yolo11.data.dataloader import build_dataloader
-from yolo11.utils.torch_utils import check_imgsz, load_checkpoint, select_device
+from yolo11.utils.torch_utils import autocast, check_imgsz, load_checkpoint, select_device
 from yolo11.data.config import load_data_config
+from yolo11.evaluation.coco import CocoEvaluation
 from yolo11.registry.metric_registry import MetricRegistry
-from yolo11.utils.bbox_utils import xywh2xyxy, box_iou
+from yolo11.utils.bbox_utils import box_iou, scale_boxes, xywh2xyxy
 from yolo11.postprocessing.nms import non_max_suppression
 
 LOGGER = logging.getLogger(__name__)
@@ -77,12 +78,13 @@ class DetectionValidator:
     def __call__(self, trainer=None, model=None):
         self.training = trainer is not None
         augment = getattr(self.args, 'augment', False) and (not self.training)
+        # Validation is read-only on the model: FP16 runs under autocast and the weights keep their dtype. Casting
+        # them (model.half() then .float()) would round the training EMA, i.e. the final model, to FP16 every epoch.
         if self.training:
             self.device = trainer.device
             self.data = trainer.data
-            self.args.half = self.device.type != "cpu" and trainer.amp
+            self.args.half = trainer.amp
             model = trainer.ema.ema or trainer.model
-            model = model.half() if getattr(self.args, 'half', False) else model.float()
             self.loss = torch.zeros_like(trainer.loss_items, device=trainer.device)
             model.eval()
         else:
@@ -90,13 +92,11 @@ class DetectionValidator:
             if isinstance(model, (str, Path)):
                 if not str(model).endswith(".pt"):
                     raise NotImplementedError("Only .pt models are supported.")
-                model = load_checkpoint(model, device=self.device, fuse=True)[0]
-                model = model.half() if getattr(self.args, 'half', False) else model.float()
-                model.eval()
-            else:
-                model = model.half() if getattr(self.args, 'half', False) else model.float()
-                model.eval()
-            self.args.half = 'float16' in str(next(model.parameters()).dtype)
+                model = load_checkpoint(model, device=self.device, fuse=True)[0].float()  # our own copy
+            model.eval()
+        self.autocast = self._use_autocast()
+        self.input_dtype = next(model.parameters()).dtype
+        if not self.training:
             self.stride = max(int(model.stride.max()), 32)
             imgsz = check_imgsz(self.args.imgsz, stride=self.stride)
             self.pt = True
@@ -114,8 +114,9 @@ class DetectionValidator:
             model.eval()
             # Warmup
             warmup_imsz = (1 if self.pt else getattr(self.args, 'batch', 1), self.data.get('channels', 3), imgsz, imgsz)
-            im = torch.empty(*warmup_imsz, dtype=torch.half if self.args.half else torch.float, device=self.device)
-            model(im)  # warmup
+            im = torch.empty(*warmup_imsz, dtype=self.input_dtype, device=self.device)
+            with autocast(self.autocast, device=self.device.type):
+                model(im)  # warmup
         preprocess_time = 0.0
         inference_time = 0.0
         loss_time = 0.0
@@ -136,7 +137,8 @@ class DetectionValidator:
             if self.device.type == 'cuda':
                 torch.cuda.synchronize(self.device)
             start = time.perf_counter()
-            preds = model(batch["img"], augment=augment)
+            with autocast(self.autocast, device=self.device.type):
+                preds = model(batch["img"], augment=augment)
             if self.device.type == 'cuda':
                 torch.cuda.synchronize(self.device)
             inference_time += time.perf_counter() - start
@@ -145,7 +147,8 @@ class DetectionValidator:
                 torch.cuda.synchronize(self.device)
             start = time.perf_counter()
             if self.training:
-                self.loss += model.loss(batch, preds)[1]
+                with autocast(self.autocast, device=self.device.type):
+                    self.loss += model.loss(batch, preds)[1]
             if self.device.type == 'cuda':
                 torch.cuda.synchronize(self.device)
             loss_time += time.perf_counter() - start
@@ -167,7 +170,6 @@ class DetectionValidator:
         self.finalize_metrics()
         self.print_results()
         if self.training:
-            model.float()
             results = {**stats, **trainer.label_loss_items(self.loss.cpu() / len(self.dataloader), prefix="val")}
             return {k: round(float(v), 5) for k, v in results.items()}  # return results as 5 decimal place floats
         else:
@@ -176,33 +178,57 @@ class DetectionValidator:
                     *tuple(self.speed.values())
                 )
             )
+            pred_file = None
             if getattr(self.args, 'save_json', False) and self.jdict:
                 pred_file = self.save_dir / "predictions.json"
                 with open(pred_file, "w", encoding="utf-8") as f:
                     json.dump(self.jdict, f)
                 LOGGER.info(f"Saved {len(self.jdict)} predictions to {pred_file}")
+            if self.coco:
+                LOGGER.info(f"Evaluating with pycocotools against {self.coco.annotation_file}...")
+                stats = {**stats, **self.coco.evaluate(pred_file, self.dataloader.dataset.im_files,
+                                                       getattr(self.args, 'classes', None))}
+                LOGGER.info("COCO: " + ", ".join(f"{k} {v:.4f}" for k, v in stats.items() if k.endswith("(COCO)")))
             LOGGER.info(f"Results saved to {self.save_dir}")
             return stats
 
+    def _use_autocast(self) -> bool:
+        """Run inference in FP16 (autocast) when ``half`` is requested; only CUDA has FP16 kernels for every layer."""
+        return bool(getattr(self.args, 'half', False)) and self.device.type == "cuda"
+
     def match_predictions(
-        self, pred_classes: torch.Tensor, true_classes: torch.Tensor, iou: torch.Tensor, use_scipy: bool = False
+        self, pred_classes: torch.Tensor, true_classes: torch.Tensor, iou: torch.Tensor, conf: torch.Tensor | None = None
     ) -> torch.Tensor:
-        """Match predictions to ground truth objects using IoU."""
-        # Dx10 matrix, where D - detections, 10 - IoU thresholds
-        correct = np.zeros((pred_classes.shape[0], self.iouv.shape[0])).astype(bool)
-        # LxD matrix where L - labels (rows), D - detections (columns)
-        correct_class = true_classes[:, None] == pred_classes
-        iou = iou * correct_class  # zero out the wrong classes
-        iou = iou.cpu().numpy()
-        for i, threshold in enumerate(self.iouv.cpu().tolist()):
-            matches = np.nonzero(iou >= threshold)  # IoU > threshold and classes match
-            matches = np.array(matches).T
-            if matches.shape[0]:
-                if matches.shape[0] > 1:
-                    matches = matches[iou[matches[:, 0], matches[:, 1]].argsort()[::-1]]
-                    matches = matches[np.unique(matches[:, 1], return_index=True)[1]]
-                    matches = matches[np.unique(matches[:, 0], return_index=True)[1]]
-                correct[matches[:, 1].astype(int), i] = True
+        """Mark each detection correct or not at every IoU threshold, matching as COCOeval does.
+
+        Detections are taken in decreasing confidence (stable order for ties) and each takes the still unmatched
+        ground truth of its class that it overlaps most, if that IoU reaches the threshold. Matching in confidence
+        order is what the precision-recall curve, built in the same order, assumes: a ground truth goes to the most
+        confident detection of it, and later duplicates are false positives.
+
+        Args:
+            pred_classes (torch.Tensor): (D,) detection classes.
+            true_classes (torch.Tensor): (G,) ground-truth classes.
+            iou (torch.Tensor): (G, D) IoU between ground truths and detections.
+            conf (torch.Tensor, optional): (D,) detection confidences; detections are taken in index order without.
+
+        Returns:
+            (torch.Tensor): (D, T) bool, T = number of IoU thresholds.
+        """
+        thresholds = self.iouv.cpu().numpy()
+        n_det = pred_classes.shape[0]
+        correct = np.zeros((n_det, len(thresholds)), dtype=bool)
+        iou = (iou * (true_classes[:, None] == pred_classes)).cpu().numpy()  # (G, D), zero across classes
+        order = np.arange(n_det) if conf is None else np.argsort(-conf.cpu().numpy(), kind="stable")
+        order = order[(iou[:, order] >= thresholds[0]).any(0)]  # only detections that can match at all
+        taken = np.zeros((len(thresholds), iou.shape[0]), dtype=bool)  # (T, G) ground truth already matched
+        rows = np.arange(len(thresholds))
+        for d in order:
+            avail = np.where(taken, -1.0, iou[:, d])  # (T, G)
+            best = avail.argmax(1)
+            hit = avail[rows, best] >= thresholds
+            correct[d, hit] = True
+            taken[rows[hit], best[hit]] = True
         return torch.tensor(correct, dtype=torch.bool, device=pred_classes.device)
 
     def get_dataloader(self, dataset_path, batch_size, mode="val"):
@@ -230,7 +256,7 @@ class DetectionValidator:
         for k, v in batch.items():
             if isinstance(v, torch.Tensor):
                 batch[k] = v.to(self.device, non_blocking=self.device.type == "cuda")
-        batch["img"] = (batch["img"].half() if getattr(self.args, 'half', False) else batch["img"].float()) / 255
+        batch["img"] = batch["img"].to(self.input_dtype) / 255  # FP16 compute, if any, comes from autocast
         return batch
 
     def postprocess(self, preds: torch.Tensor) -> list[dict[str, torch.Tensor]]:
@@ -267,6 +293,15 @@ class DetectionValidator:
             self.class_map = list(range(1, len(model.names) + 1))
         self.names = model.names
         self.nc = len(model.names)
+        self.coco = None
+        anno = self.data.get("coco_annotations")
+        if anno and not self.training:  # official COCO evaluation (final/standalone validation only, as the reference)
+            if getattr(self.args, 'single_cls', False):
+                LOGGER.warning("single_cls merges COCO's categories: skipping pycocotools evaluation")
+            else:
+                self.coco = CocoEvaluation(anno, model.names)  # checks class order against the annotation file
+                self.class_map = self.coco.category_ids
+                self.args.save_json = True
         self.end2end = getattr(model, "end2end", False)
         self.seen = 0
         self.jdict = []
@@ -277,7 +312,7 @@ class DetectionValidator:
         for si, pred in enumerate(preds):
             self.seen += 1
             pbatch = self._prepare_batch(si, batch)
-            predn = self._prepare_pred(pred)
+            predn = self._prepare_pred(pred, pbatch)
             cls = pbatch["cls"].cpu().numpy()
             no_pred = predn["cls"].shape[0] == 0
             self.metrics.update_stats(
@@ -293,14 +328,12 @@ class DetectionValidator:
             if no_pred:
                 continue
             
-            # Save predictions
-            if getattr(self.args, 'save_json', False) or getattr(self.args, 'save_txt', False):
-                predn_scaled = self.scale_preds(predn, pbatch)
+            # Save predictions (already in original-image pixels)
             if getattr(self.args, 'save_json', False):
-                self.pred_to_json(predn_scaled, pbatch)
+                self.pred_to_json(predn, pbatch)
             if getattr(self.args, 'save_txt', False):
                 self.save_one_txt(
-                    predn_scaled,
+                    predn,
                     getattr(self.args, 'save_conf', False),
                     pbatch["ori_shape"],
                     self.save_dir / "labels" / f"{Path(pbatch['im_file']).stem}.txt",
@@ -337,7 +370,7 @@ class DetectionValidator:
                 )
 
     def _prepare_batch(self, si: int, batch: dict[str, Any]) -> dict[str, Any]:
-        """Prepare a batch of images and annotations for validation."""
+        """Ground truth of image ``si`` as xyxy pixels of the original image (see ``_prepare_pred``)."""
         idx = batch["batch_idx"] == si
         cls = batch["cls"][idx].squeeze(-1)
         bbox = batch["bboxes"][idx]
@@ -345,7 +378,8 @@ class DetectionValidator:
         imgsz = batch["img"].shape[2:]
         ratio_pad = batch["ratio_pad"][si]
         if cls.shape[0]:
-            bbox = xywh2xyxy(bbox) * torch.tensor(imgsz, device=self.device)[[1, 0, 1, 0]]  # target boxes
+            bbox = xywh2xyxy(bbox) * torch.tensor(imgsz, device=self.device)[[1, 0, 1, 0]]  # letterboxed pixels
+            bbox = scale_boxes(imgsz, bbox, ori_shape, ratio_pad=ratio_pad)  # original-image pixels
         return {
             "cls": cls,
             "bboxes": bbox,
@@ -355,24 +389,15 @@ class DetectionValidator:
             "im_file": batch["im_file"][si],
         }
 
-    def _prepare_pred(self, pred: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Prepare predictions for evaluation against ground truth."""
-        if getattr(self.args, 'single_cls', False):
-            pred["cls"] *= 0
-        return pred
+    def _prepare_pred(self, pred: dict[str, torch.Tensor], pbatch: dict[str, Any]) -> dict[str, torch.Tensor]:
+        """Detections in original-image pixels, clipped to the image, exactly as ``Predictor`` returns them.
 
-    def scale_preds(self, predn: dict[str, torch.Tensor], pbatch: dict[str, Any]) -> dict[str, torch.Tensor]:
-        from yolo11.utils.bbox_utils import scale_boxes
-        
-        return {
-            **predn,
-            "bboxes": scale_boxes(
-                pbatch["imgsz"],
-                predn["bboxes"].clone(),
-                pbatch["ori_shape"],
-                ratio_pad=pbatch["ratio_pad"],
-            ),
-        }
+        Scoring in letterboxed coordinates would leave boxes that reach into the padding unclipped: an object at the
+        image border would then be scored on a box larger than any the model's users receive, lowering its IoU.
+        """
+        bboxes = scale_boxes(pbatch["imgsz"], pred["bboxes"].clone(), pbatch["ori_shape"], ratio_pad=pbatch["ratio_pad"])
+        cls = pred["cls"] * 0 if getattr(self.args, 'single_cls', False) else pred["cls"]
+        return {**pred, "bboxes": bboxes, "cls": cls}
 
     def save_one_txt(self, predn: dict[str, torch.Tensor], save_conf: bool, shape: tuple[int, int], file: Path) -> None:
         from yolo11.evaluation.results import Results
@@ -389,7 +414,7 @@ class DetectionValidator:
         
         path = Path(pbatch["im_file"])
         stem = path.stem
-        image_id = int(stem) if stem.isnumeric() else stem
+        image_id = self.coco.image_id(path) if self.coco else int(stem) if stem.isnumeric() else stem
         box = xyxy2xywh(predn["bboxes"])  # xywh
         box[:, :2] -= box[:, 2:] / 2  # xy center to top-left corner
         for b, s, c in zip(box.tolist(), predn["conf"].tolist(), predn["cls"].tolist()):
@@ -408,4 +433,4 @@ class DetectionValidator:
         if batch["cls"].shape[0] == 0 or preds["cls"].shape[0] == 0:
             return {"tp": np.zeros((preds["cls"].shape[0], self.niou), dtype=bool)}
         iou = box_iou(batch["bboxes"], preds["bboxes"])
-        return {"tp": self.match_predictions(preds["cls"], batch["cls"], iou).cpu().numpy()}
+        return {"tp": self.match_predictions(preds["cls"], batch["cls"], iou, preds["conf"]).cpu().numpy()}
