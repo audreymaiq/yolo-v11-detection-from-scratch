@@ -172,13 +172,13 @@ def checkpoint_writer(job):
     with torch.no_grad():
         for p in trainer.model.parameters():
             p.add_(1)
-    original_temporary = files.tempfile.NamedTemporaryFile
+    original_temporary = files._open_temporary
     original_replace = files.os.replace
     stage = job["stage"]
 
-    def temporary_file(*args, **kwargs):
-        file = original_temporary(*args, **kwargs)
-        if Path(kwargs["dir"]) == trainer.wdir and kwargs["prefix"] == f".{trainer.last.name}.":
+    def temporary_file(path, mode):
+        file = original_temporary(path, mode)
+        if Path(path) == trainer.last:
             if stage == "before_write":
                 wait_for_kill(job["ready"], {"stage": stage, "temporary": file.name})
             if stage == "during_write":
@@ -203,7 +203,7 @@ def checkpoint_writer(job):
             wait_for_kill(job["ready"], {"stage": stage})
         return result
 
-    files.tempfile.NamedTemporaryFile = temporary_file
+    files._open_temporary = temporary_file
     files.os.replace = replace
     if job["operation"] == "save_model":
         trainer.save_model()

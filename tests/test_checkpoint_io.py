@@ -52,9 +52,9 @@ def test_failure_before_replace_preserves_previous_file(tmp_path, monkeypatch, e
         raise OSError(errno.ENOSPC, f"Injected {stage} failure")
 
     if stage == "create":
-        monkeypatch.setattr(files.tempfile, "NamedTemporaryFile", fail)
+        monkeypatch.setattr(files, "_open_temporary", fail)
     elif stage in {"write", "flush"}:
-        original = files.tempfile.NamedTemporaryFile
+        original = files._open_temporary
 
         @contextmanager
         def broken_stream(*args, **kwargs):
@@ -71,7 +71,7 @@ def test_failure_before_replace_preserves_previous_file(tmp_path, monkeypatch, e
                     file.flush = fail
                 yield file
 
-        monkeypatch.setattr(files.tempfile, "NamedTemporaryFile", broken_stream)
+        monkeypatch.setattr(files, "_open_temporary", broken_stream)
     elif stage == "file_fsync":
         monkeypatch.setattr(files.os, "fsync", fail)
     elif stage == "replace":
@@ -182,3 +182,153 @@ def test_successful_finalization_still_strips_training_state(disposable_trainer)
     checkpoint = torch.load(destination, map_location="cpu", weights_only=False)
     assert checkpoint["epoch"] == -1 and checkpoint["optimizer"] is None and checkpoint["train_state"] is None
     assert next(checkpoint["model"].parameters()).dtype == torch.float16
+
+
+class RetryClock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+@pytest.mark.parametrize("recover", [False, True])
+def test_windows_replace_retries_only_within_budget(tmp_path, monkeypatch, winerror, recover):
+    destination = tmp_path / "checkpoint.pt"
+    destination.write_bytes(b"previous checkpoint")
+    error = PermissionError(errno.EACCES, "reader still open")
+    error.winerror = winerror
+    clock = RetryClock()
+    replace = files.os.replace
+    attempts = []
+
+    def locked_replace(source, target):
+        assert destination.read_bytes() == b"previous checkpoint"
+        assert Path(source).read_bytes() == b"new checkpoint"
+        attempts.append(1)
+        if not recover or len(attempts) < 3:
+            raise error
+        return replace(source, target)
+
+    monkeypatch.setattr(files, "_WINDOWS", True)
+    monkeypatch.setattr(files, "_REPLACE_TIMEOUT", 0.05)
+    monkeypatch.setattr(files, "time", clock)
+    monkeypatch.setattr(files.os, "replace", locked_replace)
+    if recover:
+        files.atomic_write_bytes(destination, b"new checkpoint")
+        assert destination.read_bytes() == b"new checkpoint"
+    else:
+        with pytest.raises(PermissionError) as caught:
+            files.atomic_write_bytes(destination, b"new checkpoint")
+        assert caught.value is error  # retain the real failure, not a generic timeout
+        assert destination.read_bytes() == b"previous checkpoint"
+    assert len(attempts) > 1
+    assert clock.sleeps and 0 < sum(clock.sleeps) <= 0.05
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+@pytest.mark.parametrize("windows, error_code, permission_error", [
+    (False, 5, True), (True, None, True), (True, 87, True), (True, 5, False),
+])
+def test_unrelated_replace_errors_fail_without_retry(tmp_path, monkeypatch, windows, error_code, permission_error):
+    destination = tmp_path / "checkpoint.pt"
+    destination.write_bytes(b"previous checkpoint")
+    error = PermissionError(errno.EACCES, "access denied") if permission_error else OSError(errno.EIO, "I/O failure")
+    error.winerror = error_code
+    clock = RetryClock()
+    attempts = []
+
+    def fail(*args):
+        attempts.append(1)
+        raise error
+
+    monkeypatch.setattr(files, "_WINDOWS", windows)
+    monkeypatch.setattr(files, "time", clock)
+    monkeypatch.setattr(files.os, "replace", fail)
+    with pytest.raises(OSError) as caught:
+        files.atomic_write_bytes(destination, b"new checkpoint")
+    assert caught.value is error
+    assert len(attempts) == 1 and not clock.sleeps
+    assert destination.read_bytes() == b"previous checkpoint"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+@pytest.mark.skipif(not files._WINDOWS, reason="Actual Windows file sharing")
+@pytest.mark.parametrize("release_reader", [False, True])
+def test_native_windows_reader_lock(tmp_path, monkeypatch, release_reader):
+    destination = tmp_path / "checkpoint.pt"
+    destination.write_bytes(b"previous checkpoint")
+    replace = files.os.replace
+    sharing_errors = []
+    if not release_reader:
+        monkeypatch.setattr(files, "_REPLACE_TIMEOUT", 0.02)
+
+    with destination.open("rb") as reader:
+        def observe_replace(source, target):
+            try:
+                return replace(source, target)
+            except PermissionError as exc:
+                sharing_errors.append(exc.winerror)
+                assert destination.read_bytes() == b"previous checkpoint"
+                if release_reader:
+                    reader.close()  # release the real OS handle, then let the production retry run
+                raise
+
+        monkeypatch.setattr(files.os, "replace", observe_replace)
+        if release_reader:
+            files.atomic_write_bytes(destination, b"new checkpoint")
+        else:
+            with pytest.raises(PermissionError):
+                files.atomic_write_bytes(destination, b"new checkpoint")
+    assert sharing_errors and all(code in {5, 32, 33} for code in sharing_errors)
+    assert destination.read_bytes() == (b"new checkpoint" if release_reader else b"previous checkpoint")
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_temporary_name_collisions_never_overwrite_another_file(tmp_path, monkeypatch):
+    destination = tmp_path / "checkpoint.pt"
+    destination.write_bytes(b"previous checkpoint")
+    collision = tmp_path / ".checkpoint.pt.fixed.tmp"
+    collision.write_bytes(b"another writer's temporary data")
+    monkeypatch.setattr(files.secrets, "token_hex", lambda count: "fixed")
+    with pytest.raises(FileExistsError):
+        files.atomic_write_bytes(destination, b"new checkpoint")
+    assert collision.read_bytes() == b"another writer's temporary data"
+    assert destination.read_bytes() == b"previous checkpoint"
+
+
+def test_keyboard_interrupt_preserves_previous_checkpoint(tmp_path):
+    destination = tmp_path / "checkpoint.pt"
+    destination.write_bytes(b"previous checkpoint")
+    with pytest.raises(KeyboardInterrupt):
+        with files.atomic_write(destination) as file:
+            file.write(b"partial checkpoint")
+            raise KeyboardInterrupt
+    assert destination.read_bytes() == b"previous checkpoint"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_directory_destination_is_rejected_before_creating_temporary_file(tmp_path):
+    destination = tmp_path / "checkpoint.pt"
+    destination.mkdir()
+    with pytest.raises(ValueError, match="regular file"):
+        files.atomic_write_bytes(destination, b"new checkpoint")
+    assert destination.is_dir() and not list(tmp_path.glob(".*.tmp"))
+
+
+def test_remove_temporaries_deletes_only_abandoned_atomic_writes(tmp_path):
+    abandoned = [tmp_path / ".last.pt.0123456789abcdef.tmp", tmp_path / ".results.csv.fedcba9876543210.tmp"]
+    kept = [tmp_path / "last.pt", tmp_path / ".notes.tmp", tmp_path / ".last.pt.user.tmp", tmp_path / "x.0123456789abcdef.tmp"]
+    for path in abandoned + kept:
+        path.write_bytes(b"data")
+    (tmp_path / ".dir.0123456789abcdef.tmp").mkdir()
+
+    files.remove_temporaries(tmp_path)
+    assert not any(path.exists() for path in abandoned)
+    assert all(path.exists() for path in kept) and (tmp_path / ".dir.0123456789abcdef.tmp").is_dir()
