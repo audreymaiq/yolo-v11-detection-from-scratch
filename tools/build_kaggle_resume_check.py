@@ -1,5 +1,6 @@
 """Package the reviewed checkpoint fix and verifier for a fresh Kaggle test checkout."""
 
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -10,9 +11,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
-    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-commit", default="HEAD", help="Base available to the Kaggle clone; defaults to HEAD")
+    args = parser.parse_args()
+    base = subprocess.check_output(["git", "rev-parse", args.base_commit], cwd=ROOT, text=True).strip()
     names = ("src/yolo11/utils/files.py", "src/yolo11/training/trainer.py", "src/yolo11/utils/torch_utils.py",
-             "tests/test_checkpoint_io.py", "tools/verify_resume.py")
+             "tests/test_checkpoint_io.py", "tests/test_checkpoint_io_posix.py", "tests/test_resume.py",
+             "tools/verify_resume.py")
     payload = {}
     for name in names:
         previous = subprocess.run(["git", "show", f"{base}:{name}"], cwd=ROOT, capture_output=True)
@@ -106,10 +111,15 @@ def main():
     '''))
     markdown("""
     Kiểm tra lỗi ghi, serialize, flush, fsync và replace; kiểm tra cả last, best, checkpoint theo epoch
-    và strip_optimizer. Trên Kaggle Linux, kiểm tra fsync thư mục cũng phải chạy, không bị skip.
+    và strip_optimizer. Trên Kaggle Linux, kiểm tra mode/umask, symlink và fsync thư mục phải chạy;
+    các test chỉ dành cho reader lock thật trên Windows được skip là bình thường.
+    test_resume.py chạy thêm vài lượt train nhỏ trên CPU (vài phút): resume sau khi ghi checkpoint thất bại
+    phải cho results.csv và weights giống hệt lượt chạy liên tục.
     """)
     code('''
-    unit = subprocess.run([sys.executable, "-m", "pytest", "tests/test_checkpoint_io.py", "-q", "--tb=short",
+    unit = subprocess.run([sys.executable, "-m", "pytest", "tests/test_checkpoint_io.py", "tests/test_checkpoint_io_posix.py",
+                           "tests/test_resume.py",
+                           "-q", "--tb=short",
                            "--basetemp", str(AUDIT / "pytest-tmp"), "--junitxml", str(AUDIT / "unit-results.xml")],
                           cwd=REPO, env=ENV, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     print(unit.stdout)
