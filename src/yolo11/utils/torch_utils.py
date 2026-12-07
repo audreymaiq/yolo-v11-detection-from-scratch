@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from yolo11 import __version__
 from yolo11.cfg import DEFAULT_CFG_DICT, DEFAULT_CFG_KEYS
 from yolo11.utils.legacy import install_legacy_aliases
+from yolo11.utils.files import atomic_write
 
 LOGGER = logging.getLogger(__name__)
 
@@ -762,7 +763,8 @@ def strip_optimizer(f: str | Path = "best.pt", s: str = "", updates: dict[str, A
 
     # Save
     combined = {**metadata, **x, **(updates or {})}
-    torch.save(combined, s or f)  # combine dicts (prefer to the right)
+    with atomic_write(s or f) as file:
+        torch.save(combined, file)  # combine dicts (prefer to the right)
     mb = os.path.getsize(s or f) / 1e6  # file size
     LOGGER.info(f"Optimizer stripped from {f},{f' saved as {s},' if s else ''} {mb:.1f}MB")
     return combined

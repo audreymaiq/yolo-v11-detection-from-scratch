@@ -24,6 +24,7 @@ from yolo11.models.model import DetectionModel
 from yolo11.utils.visualize_utils import plot_images, plot_labels, plot_results
 from yolo11.utils.torch_utils import ModelEMA, EarlyStopping, init_seeds, unwrap_model, autocast, check_amp, check_imgsz, load_checkpoint, attempt_compile, one_cycle, strip_optimizer, torch_distributed_zero_first, print_args, get_cfg, get_save_dir, select_device, get_rng_state, set_rng_state
 from yolo11.utils.provenance import collect_provenance, summary
+from yolo11.utils.files import atomic_write_bytes
 from yolo11.training.losses import v8DetectionLoss
 from yolo11 import __version__
 
@@ -832,8 +833,8 @@ class DetectionTrainer:
         
         # Save checkpoints
         self.wdir.mkdir(parents=True, exist_ok=True)
-        self.last.write_bytes(serialized_ckpt)
+        atomic_write_bytes(self.last, serialized_ckpt)
         if self.best_fitness == self.fitness:
-            self.best.write_bytes(serialized_ckpt)
+            atomic_write_bytes(self.best, serialized_ckpt)
         if (self.save_period > 0) and (self.epoch % self.save_period == 0):
-            (self.wdir / f"epoch{self.epoch}.pt").write_bytes(serialized_ckpt)
+            atomic_write_bytes(self.wdir / f"epoch{self.epoch}.pt", serialized_ckpt)
