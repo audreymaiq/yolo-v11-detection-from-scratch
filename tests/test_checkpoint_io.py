@@ -322,6 +322,72 @@ def test_directory_destination_is_rejected_before_creating_temporary_file(tmp_pa
     assert destination.is_dir() and not list(tmp_path.glob(".*.tmp"))
 
 
+def _publish_only_last(trainer, monkeypatch, fitness):
+    """Epoch 1 publishes last.pt; the next file (best.pt or epoch1.pt) fails as a full disk or a kill would stop it."""
+    trainer.epoch, trainer.fitness = 1, fitness
+    trainer.best_fitness = max(trainer.best_fitness, fitness)
+    replace = files.os.replace
+
+    def fail_after_last(source, dest):
+        if Path(dest).name != "last.pt":
+            raise OSError(errno.ENOSPC, "Injected publication failure")
+        return replace(source, dest)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(files.os, "replace", fail_after_last)
+        with pytest.raises(OSError, match="publication failure"):
+            trainer.save_model()
+    return torch.load(trainer.last, map_location="cpu", weights_only=False)
+
+
+@pytest.mark.parametrize("fitness, republished", [(0.9, True), (0.3, False)])
+def test_resume_republishes_the_checkpoint_as_save_model_decided(disposable_trainer, monkeypatch, fitness, republished):
+    """A new best whose best.pt never landed would otherwise stay lost: resumed best_fitness already counts it."""
+    trainer = disposable_trainer
+    previous_best = trainer.best.read_bytes()
+    ckpt = _publish_only_last(trainer, monkeypatch, fitness)
+    assert not (trainer.wdir / "epoch1.pt").exists()
+    trainer.args.resume, trainer.save_dir, trainer.csv = str(trainer.last), trainer.wdir.parent, trainer.wdir.parent / "r"
+
+    trainer._restore_run_artifacts(ckpt)
+    last = trainer.last.read_bytes()
+    assert trainer.best.read_bytes() == (last if republished else previous_best)
+    assert (trainer.wdir / "epoch1.pt").read_bytes() == last  # save_period=1
+
+
+def _resume_with_results(trainer, contents, epoch):
+    trainer.save_dir = trainer.wdir.parent
+    trainer.csv = trainer.save_dir / "results.csv"
+    trainer.csv.write_bytes(contents)
+    ckpt = torch.load(trainer.last, map_location="cpu", weights_only=False)
+    ckpt["epoch"] = epoch
+    trainer.args.resume = str(trainer.last)
+    trainer._restore_run_artifacts(ckpt)
+
+
+@pytest.mark.parametrize("valid, tail", [
+    (11, b"12,24,0.5\r\n"),  # complete row of an epoch whose checkpoint was never published
+    (11, b"1"),  # epoch 12's row torn after "1", which alone would parse as a committed epoch
+    (10, b"\x00\x00\x00\r\n11,22,0.5\r\n"),  # zeros a crash can leave in the unsynced log: nothing after is trusted
+])
+def test_resume_keeps_only_committed_results_rows_byte_for_byte(disposable_trainer, valid, tail):
+    committed = b"epoch,time,fitness\r\n" + b"".join(b"%d,%d,0.5\r\n" % (e, 2 * e) for e in range(1, valid + 1))
+    _resume_with_results(disposable_trainer, committed + tail, epoch=10)  # 0-based: epochs 1..11 are committed
+    assert disposable_trainer.csv.read_bytes() == committed
+
+
+@pytest.mark.parametrize("contents", [b"", b"epoch,ti"])
+def test_resume_replaces_results_without_a_complete_header(disposable_trainer, contents):
+    """Appending to a torn header would merge the next row into it; resuming must start a fresh, valid csv."""
+    trainer = disposable_trainer
+    _resume_with_results(trainer, contents, epoch=0)
+    assert not trainer.csv.exists()
+    trainer.epoch, trainer.train_time_start = 1, 0.0
+    trainer.save_metrics({"fitness": 0.5})
+    header, row = trainer.csv.read_text().splitlines()
+    assert header == "epoch,time,fitness" and row.startswith("2,")
+
+
 def test_remove_temporaries_deletes_only_abandoned_atomic_writes(tmp_path):
     abandoned = [tmp_path / ".last.pt.0123456789abcdef.tmp", tmp_path / ".results.csv.fedcba9876543210.tmp"]
     kept = [tmp_path / "last.pt", tmp_path / ".notes.tmp", tmp_path / ".last.pt.user.tmp", tmp_path / "x.0123456789abcdef.tmp"]

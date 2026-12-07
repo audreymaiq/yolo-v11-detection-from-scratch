@@ -6,6 +6,7 @@ first step after a resume depends on when the last one was. Each scenario resume
 where mosaic closes, as each takes a different code path.
 """
 
+import errno
 import json
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import yaml
 
 from yolo11.cli.main import main
 from yolo11.data.dataloader import EpochShuffleSampler
+from yolo11.training import trainer as trainer_module
 from yolo11.training.trainer import DetectionTrainer
 from yolo11.utils.torch_utils import load_checkpoint
 
@@ -76,6 +78,36 @@ def runs(request, tiny_dataset, tmp_path_factory):
 
     assert main(["train", "--config", str(cfg), "--resume", str(last)]) == 0
     return out / "full", out / "stopped", interrupted, stop_after
+
+
+def test_failed_publication_resumes_like_an_uninterrupted_run(runs, tiny_dataset, tmp_path):
+    """An epoch's results.csv row is written before its checkpoint; resuming must not repeat it."""
+    full, _, _, stop_after = runs
+    fail_epoch = stop_after + 1
+    close_mosaic = yaml.safe_load((full / "args.yaml").read_text())["close_mosaic"]
+    cfg = _config(tiny_dataset, tmp_path, "failed", close_mosaic)
+    publish, published = trainer_module.atomic_write_bytes, []
+
+    def disk_full_at_fail_epoch(path, data):
+        if Path(path).name == "last.pt":
+            published.append(path)
+            if len(published) == fail_epoch + 1:
+                raise OSError(errno.ENOSPC, "No space left on device")
+        publish(path, data)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(trainer_module, "atomic_write_bytes", disk_full_at_fail_epoch)
+        with pytest.raises(OSError, match="No space"):
+            main(["train", "--config", str(cfg)])
+    run = tmp_path / "failed"
+    assert [row["epoch"] for row in _results(run)][-1] == str(fail_epoch + 1)  # the uncommitted epoch's row
+    (run / "weights" / ".last.pt.0123456789abcdef.tmp").write_bytes(b"left by a killed write")
+
+    assert main(["train", "--config", str(cfg), "--resume", str(run / "weights" / "last.pt")]) == 0
+    assert _results(full) == _results(run)
+    a, b = _final_state(full), _final_state(run)
+    assert all(torch.equal(a[k], b[k]) for k in a)
+    assert not list(run.rglob("*.tmp"))
 
 
 def test_interrupted_checkpoint_holds_training_state(runs):

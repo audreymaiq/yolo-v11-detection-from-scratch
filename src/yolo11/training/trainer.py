@@ -24,7 +24,7 @@ from yolo11.models.model import DetectionModel
 from yolo11.utils.visualize_utils import plot_images, plot_labels, plot_results
 from yolo11.utils.torch_utils import ModelEMA, EarlyStopping, init_seeds, unwrap_model, autocast, check_amp, check_imgsz, load_checkpoint, attempt_compile, one_cycle, strip_optimizer, torch_distributed_zero_first, print_args, get_cfg, get_save_dir, select_device, get_rng_state, set_rng_state
 from yolo11.utils.provenance import collect_provenance, summary
-from yolo11.utils.files import atomic_write_bytes
+from yolo11.utils.files import atomic_write_bytes, remove_temporaries
 from yolo11.training.losses import v8DetectionLoss
 from yolo11 import __version__
 
@@ -767,6 +767,47 @@ class DetectionTrainer:
         if self.tracker:
             self.tracker.log_params(summary(current))
 
+    def _restore_run_artifacts(self, ckpt):
+        """Roll the run directory back to the resumed checkpoint, the last state the run committed.
+
+        A stopped run can leave results.csv with the row of an epoch whose checkpoint was never published (rows are
+        written before checkpoints), best.pt or epoch{N}.pt missing the epoch whose last.pt was published, and
+        temporaries of interrupted writes. Republishing the checkpoint with the decisions ``save_model`` made for it
+        and dropping uncommitted rows lets the run continue as if it had never stopped.
+        """
+        for directory in (self.wdir, self.save_dir):
+            remove_temporaries(directory)
+        metrics = ckpt.get("train_metrics") or {}
+        is_best = "fitness" in metrics and ckpt.get("best_fitness") == metrics["fitness"]  # save_model's test
+        self._publish_checkpoint(Path(self.args.resume).read_bytes(), ckpt["epoch"], is_best)
+        self._truncate_results(ckpt["epoch"] + 1)  # the csv counts epochs from 1
+
+    def _truncate_results(self, epochs: int):
+        """Cut results.csv to its longest valid prefix: a complete header, then complete rows of epochs <= ``epochs``.
+
+        The log is not authoritative, so damage never blocks a resume: a row torn by a kill, garbage left by a crash
+        (the csv is not fsynced) and rows after it are dropped; a file without a complete header holds no rows and is
+        removed so the next epoch writes a fresh header.
+        """
+        if not self.csv.exists():
+            return
+        lines = self.csv.read_bytes().splitlines(keepends=True)
+        if not lines or not lines[0].endswith(b"\n"):
+            LOGGER.warning(f"Removing {self.csv}: it has no complete header")
+            self.csv.unlink()
+            return
+        kept = 1
+        for line in lines[1:]:
+            try:
+                if not (line.endswith(b"\n") and float(line.split(b",", 1)[0]) <= epochs):
+                    break
+            except ValueError:
+                break
+            kept += 1
+        if kept < len(lines):
+            LOGGER.info(f"Dropping {len(lines) - kept} uncommitted or damaged row(s) from {self.csv}")
+            atomic_write_bytes(self.csv, b"".join(lines[:kept]))
+
     def resume_training(self, ckpt):
         """Resume YOLO training from given epoch and best fitness."""
         if ckpt is None or not self.resume:
@@ -784,6 +825,7 @@ class DetectionTrainer:
             )
             self.epochs += ckpt["epoch"]  # finetune additional epochs
         self._load_checkpoint_state(ckpt)
+        self._restore_run_artifacts(ckpt)
         self.start_epoch = start_epoch
         close_mosaic = getattr(self.args, 'close_mosaic', 10)  # Safe access with default
         if close_mosaic and start_epoch > (self.epochs - close_mosaic):  # at == the training loop closes it
@@ -829,12 +871,13 @@ class DetectionTrainer:
             },
             buffer,
         )
-        serialized_ckpt = buffer.getvalue()
-        
-        # Save checkpoints
+        self._publish_checkpoint(buffer.getvalue(), self.epoch, self.best_fitness == self.fitness)
+
+    def _publish_checkpoint(self, data: bytes, epoch: int, is_best: bool):
+        """Publish one serialized checkpoint as last.pt first (the commit point), then best.pt and epoch{N}.pt."""
         self.wdir.mkdir(parents=True, exist_ok=True)
-        atomic_write_bytes(self.last, serialized_ckpt)
-        if self.best_fitness == self.fitness:
-            atomic_write_bytes(self.best, serialized_ckpt)
-        if (self.save_period > 0) and (self.epoch % self.save_period == 0):
-            atomic_write_bytes(self.wdir / f"epoch{self.epoch}.pt", serialized_ckpt)
+        atomic_write_bytes(self.last, data)
+        if is_best:
+            atomic_write_bytes(self.best, data)
+        if (self.save_period > 0) and (epoch % self.save_period == 0):
+            atomic_write_bytes(self.wdir / f"epoch{epoch}.pt", data)
